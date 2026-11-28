@@ -242,6 +242,7 @@ export class NotificationRecipientsService {
         id: true,
         title: true,
         deletedAt: true,
+        isPublished: true,
         requiresOwnCode: true,
         chapter: { select: { title: true } },
         course: { select: COURSE_SELECT },

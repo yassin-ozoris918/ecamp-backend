@@ -11,6 +11,7 @@ import { Role } from '@prisma/client';
 import { validateCourseTargeting, validateCourseTargetingAsync } from '../common/utils/segmentation-validation.util';
 import { deleteNotificationsForCourse } from '../notifications/content-notification-outbox';
 import { filterUnreferencedUrls } from '../common/storage-refs';
+import { PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 @Injectable()
 export class CoursesService {
   constructor(private prisma: PrismaService) {}
@@ -356,6 +357,7 @@ export class CoursesService {
         sortOrder: lec.sortOrder,
         chapterId: lec.chapterId,
         requiresOwnCode: !!lec.requiresOwnCode,
+        isPublished: lec.isPublished !== false,
         items,
       };
     };
@@ -748,8 +750,8 @@ export class CoursesService {
           },
         },
         lectures: {
-          where: {
-            },
+          // Students never see unpublished lectures.
+          where: PUBLISHED_LECTURE,
           select: {
             id: true,
             title: true,
@@ -797,8 +799,8 @@ export class CoursesService {
         },
         // Only show lectures that are officially published so students don't see drafts
         lectures: {
-          where: {
-            },
+          // Students never see unpublished lectures.
+          where: PUBLISHED_LECTURE,
           select: {
             id: true,
             title: true,

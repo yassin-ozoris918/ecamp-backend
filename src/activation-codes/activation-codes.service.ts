@@ -10,7 +10,7 @@ import { GenerateCodesDto } from './dto/generate-codes.dto';
 import { RedeemCodeDto } from './dto/redeem-code.dto';
 import * as crypto from 'crypto';
 import { CodeStatus, ActivationCodeType, EducationLevel, LectureAccessSource } from '@prisma/client';
-import { effectiveLectureAccess } from '../common/lecture-lock.policy';
+import { effectiveLectureAccess, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 import { codeError } from './code-errors';
 import type { RedeemFilesDto } from './dto/redeem-files.dto';
 
@@ -208,7 +208,8 @@ export class ActivationCodesService {
 
       if (dto.targetType === 'LECTURE') {
         const lecture = await tx.lecture.findUnique({ where: { id: dto.targetId } });
-        if (!lecture) codeError('notFound', 'TARGET_NOT_FOUND', 'Lecture not found.');
+        // A hidden (unpublished) lecture can't take a code: the code stays unused.
+        if (!lecture || !isLecturePublished(lecture)) codeError('notFound', 'TARGET_NOT_FOUND', 'Lecture not found.');
         
         const existingAccess = await tx.studentLectureAccess.findFirst({
           where: { studentId, lectureId: dto.targetId, },
@@ -308,7 +309,7 @@ export class ActivationCodesService {
             where: { id: dto.targetId },
             include: { lecture: true }
           });
-          if (!attachment || attachment.deletedAt) codeError('notFound', 'TARGET_NOT_FOUND', 'File not found.');
+          if (!attachment || attachment.deletedAt || !isLecturePublished(attachment.lecture)) codeError('notFound', 'TARGET_NOT_FOUND', 'File not found.');
           targetCourseId = attachment.lecture.courseId;
         } else {
           const course = await tx.course.findUnique({ where: { id: dto.targetId } });
@@ -417,7 +418,7 @@ export class ActivationCodesService {
     let courseId = dto.courseId ?? null;
     if (dto.attachmentId) {
       attachment = await this.prisma.attachment.findFirst({
-        where: { id: dto.attachmentId, deletedAt: null },
+        where: { id: dto.attachmentId, deletedAt: null, lecture: PUBLISHED_LECTURE },
         select: { id: true, title: true, lecture: { select: { id: true, title: true, courseId: true, requiresOwnCode: true } } },
       });
       if (!attachment?.lecture) codeError('notFound', 'TARGET_NOT_FOUND', 'File not found.');

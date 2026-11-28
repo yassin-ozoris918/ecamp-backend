@@ -8,8 +8,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateLectureDto } from './dto/create-lecture.dto';
 import { UpdateLectureDto } from './dto/update-lecture.dto';
 import { LectureAccessSource, Role } from '@prisma/client';
-import { courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked } from '../common/lecture-lock.policy';
-import { deleteNotificationsForLecture } from '../notifications/content-notification-outbox';
+import { assertLecturePublished, courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import {
+  cancelPendingNotificationsForLecture,
+  deleteNotificationsForLecture,
+  enqueueLecturePublishedNotification,
+} from '../notifications/content-notification-outbox';
 import { filterUnreferencedUrls } from '../common/storage-refs';
 import { CloudflareService } from '../cloudflare/cloudflare.service';
 import { ViewLimitService } from '../sessions/view-limit.service';
@@ -49,7 +53,8 @@ export class LecturesService {
         title: dto.title,
         description: dto.description,
         sortOrder: dto.sortOrder || 0,
-        isPublished: dto.isPublished || false,
+        // New lectures are visible right away (as before); hide them from the course builder.
+        isPublished: dto.isPublished ?? true,
         courseId: dto.courseId,
         chapterId: dto.chapterId || null,
         durationDays: dto.durationDays || 0,
@@ -64,16 +69,82 @@ export class LecturesService {
     });
   }
 
-  async findByCourse(courseId: string) {
+  async findByCourse(courseId: string, studentView = false) {
     const course = await this.prisma.course.findUnique({
       where: { id: courseId },
     });
     if (!course) throw new NotFoundException('Course not found');
 
     return this.prisma.lecture.findMany({
-      where: { courseId, },
+      where: { courseId, ...(studentView ? PUBLISHED_LECTURE : {}) },
       orderBy: { sortOrder: 'asc' },
     });
+  }
+
+  /** GET /lectures/:id: students only see published lectures. */
+  async findOneForViewer(id: string, studentView: boolean) {
+    const lecture = await this.findOne(id);
+    if (studentView) assertLecturePublished(lecture);
+    return lecture;
+  }
+
+  /**
+   * Publish or unpublish one lecture. An unpublished lecture is hidden from students, but nothing is
+   * deleted (access, progress and codes stay). Publishing can announce it like a new lecture.
+   */
+  async setPublished(id: string, published: boolean, notify: boolean, userId: string, role: Role) {
+    const lecture = await this.findOne(id);
+    await this.verifyCourseOwnership(lecture.courseId, userId, role);
+    if (lecture.isPublished === published) {
+      return { id, isPublished: published, changed: false, notified: false };
+    }
+    const now = new Date();
+    const notified = await this.prisma.$transaction(async (tx) => {
+      await tx.lecture.update({ where: { id }, data: { isPublished: published } });
+      if (!published) {
+        await cancelPendingNotificationsForLecture(tx, id);
+        return false;
+      }
+      return notify ? enqueueLecturePublishedNotification(tx, id, now) : false;
+    });
+    return { id, isPublished: published, changed: true, notified };
+  }
+
+  /** Publish or unpublish every lecture of a course (or of one of its chapters) at once. */
+  async setPublishedMany(
+    courseId: string,
+    chapterId: string | undefined,
+    published: boolean,
+    notify: boolean,
+    userId: string,
+    role: Role,
+  ) {
+    await this.verifyCourseOwnership(courseId, userId, role);
+    if (chapterId) {
+      const chapter = await this.prisma.chapter.findFirst({ where: { id: chapterId, courseId }, select: { id: true } });
+      if (!chapter) throw new NotFoundException('Chapter not found in this course');
+    }
+    const lectures = await this.prisma.lecture.findMany({
+      where: { courseId, ...(chapterId ? { chapterId } : {}), isPublished: !published },
+      select: { id: true },
+    });
+    if (lectures.length === 0) return { changed: 0, notified: 0 };
+
+    const ids = lectures.map((l) => l.id);
+    const now = new Date();
+    const notified = await this.prisma.$transaction(
+      async (tx) => {
+        await tx.lecture.updateMany({ where: { id: { in: ids } }, data: { isPublished: published } });
+        let count = 0;
+        for (const lectureId of ids) {
+          if (!published) await cancelPendingNotificationsForLecture(tx, lectureId);
+          else if (notify && (await enqueueLecturePublishedNotification(tx, lectureId, now))) count++;
+        }
+        return count;
+      },
+      { timeout: 60_000 },
+    );
+    return { changed: ids.length, notified };
   }
 
   async findOne(id: string) {
@@ -242,6 +313,7 @@ export class LecturesService {
 
   async startAccess(lectureId: string, studentId: string) {
     const lecture = await this.findOne(lectureId);
+    assertLecturePublished(lecture);
 
     // --- Demo account bypass: grant access immediately with no restrictions ---
     const student = await this.prisma.user.findUnique({ where: { id: studentId } });
@@ -376,6 +448,9 @@ export class LecturesService {
         playbackSessionId: 'instructor-bypass',
       };
     }
+
+    // Hidden (unpublished) lectures can't be watched by any student, demo accounts included.
+    assertLecturePublished(session.lecture);
 
     // --- Demo account bypass: skip all access, expiry, and view-limit checks ---
     const student = await this.prisma.user.findUnique({ where: { id: studentId } });

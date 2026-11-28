@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AttemptStatus } from '@prisma/client';
-import { courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked } from '../common/lecture-lock.policy';
+import { assertLecturePublished, courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { StorageService } from '../storage/storage.service';
 import { CloudflareService } from '../cloudflare/cloudflare.service';
@@ -23,7 +23,7 @@ export class ProgressService {
     const lectureAccesses = await this.prisma.studentLectureAccess.findMany({
       where: { 
         studentId,
-        lecture: { course: { status: 'PUBLISHED' } }
+        lecture: { course: { status: 'PUBLISHED' }, ...PUBLISHED_LECTURE }
       },
       include: {
         lecture: {
@@ -48,6 +48,7 @@ export class ProgressService {
           include: {
             instructors: { include: { instructor: { select: { id: true, fullName: true } } } },
             lectures: {
+               where: PUBLISHED_LECTURE,
                include: {
                   sessions: { where: { }, select: { id: true } },
                   quizzes: { where: { }, select: { id: true } },
@@ -171,6 +172,7 @@ export class ProgressService {
     });
 
     if (!lectureInfo) throw new NotFoundException('Lecture not found');
+    assertLecturePublished(lectureInfo);
 
     // Locked lecture: only its own lecture code (or admin/demo) opens it — never the course or free status.
     const access = effectiveLectureAccess(
@@ -375,7 +377,7 @@ export class ProgressService {
     playlist.sort((a, b) => a.orderIndex - b.orderIndex);
 
     const allLectures = await this.prisma.lecture.findMany({
-      where: { courseId: lectureInfo.courseId, },
+      where: { courseId: lectureInfo.courseId, ...PUBLISHED_LECTURE },
       orderBy: { sortOrder: 'asc' },
       select: { id: true, title: true },
     });
@@ -390,14 +392,14 @@ export class ProgressService {
         orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }],
         include: {
           lectures: {
-            where: { },
+            where: PUBLISHED_LECTURE,
             orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
             select: { id: true, title: true, thumbnailUrl: true },
           },
         },
       }),
       this.prisma.lecture.findMany({
-        where: { courseId: lectureInfo.courseId, chapterId: null, },
+        where: { courseId: lectureInfo.courseId, chapterId: null, ...PUBLISHED_LECTURE },
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
         select: { id: true, title: true, thumbnailUrl: true },
       }),
@@ -535,6 +537,7 @@ export class ProgressService {
       title: true,
       requiresOwnCode: true,
       deletedAt: true,
+      isPublished: true,
       chapter: { select: { title: true } },
       course: { select: { id: true, title: true, status: true, isFree: true, deletedAt: true } },
       sessions: { where: { deletedAt: null }, orderBy: [{ sortOrder: 'asc' as const }, { createdAt: 'asc' as const }], select: { id: true, title: true } },
@@ -582,7 +585,7 @@ export class ProgressService {
     const passedSet = new Set(passed.map((q) => q.quizId));
 
     const lectures = lectureAccess
-      .filter((a) => !a.lecture.deletedAt && visible(a.lecture.course) && effectiveLectureAccess(a.lecture, a))
+      .filter((a) => !a.lecture.deletedAt && isLecturePublished(a.lecture) && visible(a.lecture.course) && effectiveLectureAccess(a.lecture, a))
       .map((a) => {
         const l = a.lecture;
         const free = l.course.isFree && courseLevelAccessApplies(l);
@@ -641,7 +644,7 @@ export class ProgressService {
       orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }],
       include: {
         lectures: {
-          where: { deletedAt: null },
+          where: { deletedAt: null, ...(studentId ? PUBLISHED_LECTURE : {}) },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
           include: {
             sessions: { where: { deletedAt: null }, orderBy: { sortOrder: 'asc' } },
@@ -652,7 +655,7 @@ export class ProgressService {
     });
 
     const standaloneLectures = await this.prisma.lecture.findMany({
-      where: { courseId, chapterId: null, deletedAt: null },
+      where: { courseId, chapterId: null, deletedAt: null, ...(studentId ? PUBLISHED_LECTURE : {}) },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
       include: {
         sessions: { where: { deletedAt: null }, orderBy: { sortOrder: 'asc' } },

@@ -145,6 +145,8 @@ export class NotificationWorkerService implements OnApplicationBootstrap, OnModu
     const course = lecture?.course;
     if (!lecture || lecture.deletedAt || !course || course.deletedAt) return { recipients: 0, skipped: 'lecture/course removed' };
     if (course.status !== CourseStatus.PUBLISHED) return { recipients: 0, skipped: 'course not published' };
+    // Hidden lectures are announced when they are published (see enqueueLecturePublishedNotification).
+    if (lecture.isPublished === false) return { recipients: 0, skipped: 'lecture not published' };
 
     // Re-validate the items: only count those that still exist (and, for videos, still have a video).
     const targetIds = events.map((e) => e.targetId);

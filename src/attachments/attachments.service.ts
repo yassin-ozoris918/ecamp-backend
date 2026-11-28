@@ -4,7 +4,7 @@ import { StorageService } from '../storage/storage.service';
 import { CoursesService } from '../courses/courses.service';
 import { CreateAttachmentDto } from './dto/create-attachment.dto';
 import { Role } from '@prisma/client';
-import { courseLevelAccessApplies, effectiveLectureAccess } from '../common/lecture-lock.policy';
+import { courseLevelAccessApplies, effectiveLectureAccess, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 import { filterUnreferencedUrls } from '../common/storage-refs';
 import {
   cancelPendingNotificationsForTarget,
@@ -85,6 +85,8 @@ export class AttachmentsService {
       include: { lecture: { include: { course: true } } },
     });
     if (!attachment || !attachment.lecture || !attachment.lecture.courseId || !attachment.lecture.course) return false;
+    // Files of an unpublished lecture are hidden with it.
+    if (!isLecturePublished(attachment.lecture)) return false;
 
     // Must be eligible for the course (this checks targeting)
     const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
@@ -139,6 +141,7 @@ export class AttachmentsService {
       where: {
         lecture: {
           courseId: { in: filterCourseIds },
+          ...PUBLISHED_LECTURE,
         },
         deletedAt: null,
         ...(search ? { title: { contains: search, mode: 'insensitive' } } : {}),

@@ -11,6 +11,7 @@ import { CreateExamDto } from './dto/create-exam.dto';
 import { UpdateExamDto } from './dto/update-exam.dto';
 import { AddExamQuestionDto } from './dto/add-exam-question.dto';
 import { QuestionType, Role, AttemptStatus } from '@prisma/client';
+import { assertLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 
 @Injectable()
@@ -228,6 +229,7 @@ export class ExamsService {
     if (!exam) throw new NotFoundException('Exam not found');
     if (!exam.isPublished)
       throw new ForbiddenException('Exam is not published');
+    await this.assertExamLectureVisible(exam.lectureId);
 
     const shuffledQuestions = exam.questions.map((q: any) => {
       const out = { ...q };
@@ -245,6 +247,12 @@ export class ExamsService {
     });
 
     return { ...exam, questions: shuffledQuestions };
+  }
+
+  /** An exam attached to an unpublished lecture is hidden from students with the lecture. */
+  private async assertExamLectureVisible(lectureId: string | null | undefined) {
+    if (!lectureId) return;
+    assertLecturePublished(await this.prisma.lecture.findUnique({ where: { id: lectureId }, select: { isPublished: true } }));
   }
 
   private async verifyExamOwnership(
@@ -292,8 +300,9 @@ export class ExamsService {
         course: {
           include: {
             lectures: {
-              // Locked lectures are sold separately, so they are not required for the course exam.
-              where: { requiresOwnCode: false },
+              // Locked lectures are sold separately, and unpublished ones are hidden, so neither is
+              // required for the course exam.
+              where: { requiresOwnCode: false, ...PUBLISHED_LECTURE },
               select: { id: true },
             },
           },
@@ -301,6 +310,7 @@ export class ExamsService {
       },
     });
     if (!exam) throw new NotFoundException('Exam not found');
+    await this.assertExamLectureVisible(exam.lectureId);
 
     // Eligibility: If this is a course-level exam, student must own all course lectures
     if (exam.courseId && exam.course) {

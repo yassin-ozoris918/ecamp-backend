@@ -7,6 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateSessionDto } from './dto/create-session.dto';
 import { UpdateSessionDto } from './dto/update-session.dto';
 import { Role } from '@prisma/client';
+import { assertLecturePublished } from '../common/lecture-lock.policy';
 import {
   cancelPendingNotificationsForTarget,
   enqueueSessionVideoNotification,
@@ -60,16 +61,26 @@ export class SessionsService {
     });
   }
 
-  async findByLecture(lectureId: string) {
+  async findByLecture(lectureId: string, studentView = false) {
     const lecture = await this.prisma.lecture.findUnique({
       where: { id: lectureId, },
     });
     if (!lecture) throw new NotFoundException('Lecture not found');
+    if (studentView) assertLecturePublished(lecture);
 
     return this.prisma.session.findMany({
       where: { lectureId, },
       orderBy: { sortOrder: 'asc' },
     });
+  }
+
+  /** GET /sessions/:id: students can't see videos of an unpublished lecture. */
+  async findOneForViewer(id: string, studentView: boolean) {
+    const session = await this.findOne(id);
+    if (studentView) {
+      assertLecturePublished(await this.prisma.lecture.findUnique({ where: { id: session.lectureId }, select: { isPublished: true } }));
+    }
+    return session;
   }
 
   async findOne(id: string) {

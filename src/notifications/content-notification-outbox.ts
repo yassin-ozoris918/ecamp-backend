@@ -119,6 +119,70 @@ export async function enqueueLectureMaterialNotification(tx: Tx, attachmentId: s
 }
 
 /**
+ * A lecture was published (or published again, e.g. at the start of a new term). Announce it to the
+ * students who can open it, like a newly released lecture. Uses the lecture's first video; a lecture
+ * with only files is announced as new files. Returns false when there is nothing to announce yet.
+ * The worker re-checks at delivery time, so unpublishing again within the debounce window cancels it.
+ */
+export async function enqueueLecturePublishedNotification(tx: Tx, lectureId: string, now = new Date()): Promise<boolean> {
+  const lecture = await tx.lecture.findFirst({
+    where: { id: lectureId, deletedAt: null },
+    select: {
+      id: true,
+      courseId: true,
+      sessions: {
+        where: { deletedAt: null, videoUrl: { not: null } },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        take: 1,
+        select: { id: true, title: true },
+      },
+      attachments: {
+        where: { deletedAt: null },
+        orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }],
+        take: 1,
+        select: { id: true, title: true },
+      },
+    },
+  });
+  if (!lecture) return false;
+
+  const video = lecture.sessions[0];
+  const file = lecture.attachments[0];
+  const target = video ?? file;
+  if (!target) return false;
+
+  const groupKey = video ? videoGroupKey(lecture.id) : materialGroupKey(lecture.id);
+  await tx.notificationEvent.createMany({
+    data: [
+      {
+        type: video ? ContentNotificationType.LECTURE_ADDED : ContentNotificationType.MATERIAL_ADDED,
+        // One announcement per publish: the same lecture can be published again next term.
+        dedupeKey: `PUBLISH:${lecture.id}:${now.getTime()}`,
+        groupKey,
+        courseId: lecture.courseId,
+        lectureId: lecture.id,
+        targetId: target.id,
+        itemTitle: target.title,
+        scheduledFor: new Date(now.getTime() + NOTIFICATION_DEBOUNCE_MS),
+      },
+    ],
+    skipDuplicates: true,
+  });
+  await slideDebounceWindow(tx, groupKey, now);
+  return true;
+}
+
+/** A lecture was unpublished: drop its notifications that have not gone out yet. */
+export function cancelPendingNotificationsForLecture(client: Tx, lectureId: string) {
+  return client.notificationEvent.deleteMany({
+    where: {
+      lectureId,
+      status: { in: [NotificationOutboxStatus.PENDING, NotificationOutboxStatus.FAILED] },
+    },
+  });
+}
+
+/**
  * A session/attachment was deleted. Cancel its notification if it has not gone out yet.
  * Already-delivered notifications are kept: they point at the lecture, which still exists.
  */

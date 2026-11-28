@@ -66,7 +66,7 @@ export class QuizzesController {
   @Get(':id')
   getQuizForStudent(@Param('id') id: string, @Req() req: RequestWithUser) {
     const studentId = req.user?.sub;
-    return this.quizzesService.getQuizForStudent(id, studentId);
+    return this.quizzesService.getQuizForStudent(id, studentId, req.user?.role === Role.STUDENT);
   }
 
   @Post(':id/start')

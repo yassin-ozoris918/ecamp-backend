@@ -11,6 +11,7 @@ import { UpdateQuizDto } from './dto/update-quiz.dto';
 import { AddQuestionDto } from './dto/add-question.dto';
 import { SubmitQuizDto } from './dto/submit-quiz.dto';
 import { Role, AttemptStatus, Prisma } from '@prisma/client';
+import { assertLecturePublished } from '../common/lecture-lock.policy';
 import { ProgressService } from '../progress/progress.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 
@@ -238,7 +239,7 @@ export class QuizzesService {
 
   // --- STUDENT METHODS ---
 
-  async getQuizForStudent(quizId: string, studentId?: string) {
+  async getQuizForStudent(quizId: string, studentId?: string, studentView = false) {
     const quiz = await this.prisma.quiz.findFirst({
       where: { id: quizId, },
       include: {
@@ -249,6 +250,9 @@ export class QuizzesService {
     });
 
     if (!quiz) throw new NotFoundException('Quiz not found or not published');
+    if (studentView) {
+      assertLecturePublished(await this.prisma.lecture.findUnique({ where: { id: quiz.lectureId }, select: { isPublished: true } }));
+    }
 
     let questionVersion: 'A' | 'B' = 'A';
 

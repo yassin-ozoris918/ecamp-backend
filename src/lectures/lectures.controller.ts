@@ -6,6 +6,7 @@ import {
   Param,
   Delete,
   Put,
+  Patch,
   UseGuards,
   Req,
   UseInterceptors,
@@ -19,6 +20,7 @@ import { LecturesService } from './lectures.service';
 import { CreateLectureDto } from './dto/create-lecture.dto';
 import { UpdateLectureDto } from './dto/update-lecture.dto';
 import { ReorderItemsPayloadDto } from './dto/reorder-items.dto';
+import { PublishLectureDto, PublishManyLecturesDto } from './dto/publish-lecture.dto';
 import { AuthGuard } from '@nestjs/passport';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -112,8 +114,23 @@ export class LecturesController {
   }
 
   @Get('course/:courseId')
-  findByCourse(@Param('courseId') courseId: string) {
-    return this.lecturesService.findByCourse(courseId);
+  findByCourse(@Param('courseId') courseId: string, @Req() req: RequestWithUser) {
+    return this.lecturesService.findByCourse(courseId, req.user.role === Role.STUDENT);
+  }
+
+  // Publish / unpublish every lecture of a course (or of one chapter) at once.
+  @Roles(Role.ADMIN)
+  @Post('publish-many')
+  @HttpCode(HttpStatus.OK)
+  publishMany(@Body() dto: PublishManyLecturesDto, @Req() req: RequestWithUser) {
+    return this.lecturesService.setPublishedMany(dto.courseId, dto.chapterId, dto.published, dto.notify ?? true, req.user.sub, req.user.role);
+  }
+
+  // Publish / unpublish one lecture. Publishing notifies students (unless notify is false).
+  @Roles(Role.ADMIN)
+  @Patch(':id/publish')
+  setPublished(@Param('id') id: string, @Body() dto: PublishLectureDto, @Req() req: RequestWithUser) {
+    return this.lecturesService.setPublished(id, dto.published, dto.notify ?? true, req.user.sub, req.user.role);
   }
 
   @Roles(Role.STUDENT, Role.INSTRUCTOR)
@@ -127,8 +144,8 @@ export class LecturesController {
   }
 
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.lecturesService.findOne(id);
+  findOne(@Param('id') id: string, @Req() req: RequestWithUser) {
+    return this.lecturesService.findOneForViewer(id, req.user.role === Role.STUDENT);
   }
 
   @Roles(Role.ADMIN)

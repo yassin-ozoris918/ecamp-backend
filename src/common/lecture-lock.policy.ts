@@ -1,3 +1,4 @@
+import { NotFoundException } from '@nestjs/common';
 import { LectureAccessSource } from '@prisma/client';
 
 /**
@@ -46,4 +47,23 @@ export function effectiveLectureAccess<T extends { source?: string | null }>(
 /** Whether full-course access, free-course status or a course-files code may open this lecture. */
 export function courseLevelAccessApplies(lecture: LockableLecture | null | undefined): boolean {
   return !isLectureLocked(lecture);
+}
+
+/**
+ * Published lectures.
+ *
+ * An unpublished lecture is hidden from students everywhere (course page, playlist, streaming, files,
+ * quizzes, exams, notifications, codes); admins and instructors still see and edit it. Student-facing
+ * queries filter with PUBLISHED_LECTURE, and single-lecture endpoints call assertLecturePublished.
+ */
+export const PUBLISHED_LECTURE = { isPublished: true } as const;
+
+export function isLecturePublished(lecture: { isPublished?: boolean | null } | null | undefined): boolean {
+  return lecture?.isPublished !== false;
+}
+
+export function assertLecturePublished(lecture: { isPublished?: boolean | null } | null | undefined): void {
+  if (!isLecturePublished(lecture)) {
+    throw new NotFoundException({ message: 'This lecture is not available right now.', code: 'LECTURE_UNPUBLISHED' });
+  }
 }

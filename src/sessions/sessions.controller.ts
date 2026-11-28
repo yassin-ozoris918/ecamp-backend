@@ -49,13 +49,13 @@ export class SessionsController {
 
   // Fetch all sessions (videos) for a specific lecture
   @Get('lecture/:lectureId')
-  findByLecture(@Param('lectureId') lectureId: string) {
-    return this.sessionsService.findByLecture(lectureId);
+  findByLecture(@Param('lectureId') lectureId: string, @Req() req: RequestWithUser) {
+    return this.sessionsService.findByLecture(lectureId, req.user.role === Role.STUDENT);
   }
 
   @Get(':id')
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.sessionsService.findOne(id);
+  findOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: RequestWithUser) {
+    return this.sessionsService.findOneForViewer(id, req.user.role === Role.STUDENT);
   }
 
   @Roles(Role.ADMIN)
