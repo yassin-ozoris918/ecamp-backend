@@ -101,6 +101,14 @@ describe('Publish / unpublish lectures (e2e)', () => {
     expect((await prisma.lecture.findUnique({ where: { id: res.body.id } }))?.isPublished).toBe(true);
   });
 
+  it('a copy of a hidden lecture starts published', async () => {
+    const src = await prisma.lecture.create({ data: { courseId: ids.OTHER, title: 'Hidden original', isPublished: false } });
+    const res = await http().post(`/content/lectures/${src.id}/copy`).set(asAdmin).send({ courseId: ids.OTHER });
+    expect(res.status).toBeLessThan(300);
+    const copy = await prisma.lecture.findFirst({ where: { courseId: ids.OTHER, title: 'Hidden original (copy)' } });
+    expect(copy?.isPublished).toBe(true);
+  });
+
   it('unpublishing hides a lecture from students everywhere, while admins still see it', async () => {
     // A new video is waiting to be announced; unpublishing cancels that.
     await http().post('/sessions').set(asAdmin).send({ lectureId: ids.LA, title: 'Part 2', videoUrl: 'https://video.test/a2.mp4' }).expect(201);

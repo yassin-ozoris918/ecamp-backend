@@ -153,7 +153,7 @@ export class ContentOrganizerService {
           description: src.description,
           sortOrder: target.nextSortOrder,
           orderIndex: src.orderIndex,
-          isPublished: src.isPublished,
+          isPublished: true, // every new lecture starts published, copies included
           thumbnailUrl: src.thumbnailUrl, // shared; thumbnailMediaId is unique, so it is not copied
           validityDays: src.validityDays,
           durationDays: src.durationDays,
