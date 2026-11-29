@@ -9,6 +9,7 @@ import {
   LectureDestinationDto,
   MATERIAL_KINDS,
   MoveMaterialDto,
+  MoveSessionDto,
   RenameDto,
   ReorderLectureMaterialsDto,
 } from './dto/content-organizer.dto';
@@ -35,6 +36,13 @@ export class ContentOrganizerController {
   @Post('lectures/:id/copy')
   copyLecture(@Param('id', ParseUUIDPipe) id: string, @Body() dto: LectureDestinationDto) {
     return this.organizer.copyLecture(id, dto);
+  }
+
+  /** Move a video session to another lecture (any chapter, any course). */
+  @Post('sessions/:id/move')
+  @HttpCode(200)
+  moveSession(@Param('id', ParseUUIDPipe) id: string, @Body() dto: MoveSessionDto) {
+    return this.organizer.moveSession(id, dto);
   }
 
   @Put('lectures/:id/materials/order')

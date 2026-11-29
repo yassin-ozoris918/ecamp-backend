@@ -42,3 +42,9 @@ export class ReorderLectureMaterialsDto {
   @IsUUID('all', { each: true })
   ids: string[];
 }
+
+/** Where a video session goes: any lecture, in any chapter or course. */
+export class MoveSessionDto {
+  @IsUUID()
+  lectureId: string;
+}

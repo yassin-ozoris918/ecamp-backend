@@ -7,7 +7,7 @@ import {
   enqueueLectureMaterialNotification,
   enqueueSessionVideoNotification,
 } from '../notifications/content-notification-outbox';
-import type { LectureDestinationDto, MaterialKind, MoveMaterialDto } from './dto/content-organizer.dto';
+import type { LectureDestinationDto, MaterialKind, MoveMaterialDto, MoveSessionDto } from './dto/content-organizer.dto';
 
 type Tx = Prisma.TransactionClient;
 
@@ -46,7 +46,7 @@ export class ContentOrganizerService {
         lectures: {
           where: { deletedAt: null },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
-          select: { id: true, title: true, chapterId: true, requiresOwnCode: true },
+          select: { id: true, title: true, chapterId: true, requiresOwnCode: true, isPublished: true },
         },
       },
     });
@@ -129,6 +129,60 @@ export class ContentOrganizerService {
       await this.announceArrivedLecture(tx, lectureId);
 
       return { lecture: updated, movedToAnotherCourse: true, studentAccessRemoved: removed.count };
+    }, TX_OPTIONS);
+  }
+
+  // ─── Sessions ──────────────────────────────────────────────────────────────
+
+  /**
+   * Move one video session to another lecture (same chapter, another chapter or another course).
+   * It goes to the end of the target lecture. The video is not re-uploaded, and students' watch
+   * progress and view counts stay with the session. Playback that is running right now is stopped
+   * (the student's access is decided by the new lecture), and its pending "new video" notification
+   * is cancelled: moving is reorganising, not new content.
+   */
+  async moveSession(sessionId: string, dto: MoveSessionDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const session = await tx.session.findFirst({
+        where: { id: sessionId },
+        select: { id: true, title: true, lectureId: true, lecture: { select: { courseId: true, title: true } } },
+      });
+      if (!session) throw new NotFoundException('Session not found.');
+      const target = await tx.lecture.findFirst({
+        where: { id: dto.lectureId },
+        select: { id: true, title: true, courseId: true, course: { select: { type: true, title: true } } },
+      });
+      if (!target) throw new NotFoundException('Target lecture not found.');
+      if (target.id === session.lectureId) {
+        return { session, moved: false, movedToAnotherCourse: false, toLecture: target.title };
+      }
+      if (target.course.type === CourseType.MATERIALS_ONLY) {
+        throw new BadRequestException('The target course is materials-only and cannot show video sessions. Choose a lecture in another course.');
+      }
+
+      // Last position in the target lecture (sessions and quizzes share one sequence).
+      const [maxSession, maxQuiz] = await Promise.all([
+        tx.session.aggregate({ where: { lectureId: target.id }, _max: { sortOrder: true } }),
+        tx.quiz.aggregate({ where: { lectureId: target.id }, _max: { sortOrder: true } }),
+      ]);
+      const next = Math.max(maxSession._max.sortOrder ?? -1, maxQuiz._max.sortOrder ?? -1) + 1;
+
+      const updated = await tx.session.update({
+        where: { id: sessionId },
+        data: { lectureId: target.id, sortOrder: next, orderIndex: next },
+      });
+      await tx.playbackSession.updateMany({
+        where: { sessionId, consumed: false, expiresAt: { gt: new Date() } },
+        data: { expiresAt: new Date(0) },
+      });
+      await cancelPendingNotificationsForTarget(tx, sessionId);
+
+      return {
+        session: updated,
+        moved: true,
+        movedToAnotherCourse: target.courseId !== session.lecture.courseId,
+        toLecture: target.title,
+      };
     }, TX_OPTIONS);
   }
 
