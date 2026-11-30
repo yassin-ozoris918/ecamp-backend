@@ -114,7 +114,15 @@ export class DeviceTrustService {
             legacyId: student.deviceId ?? input?.legacyId ?? input?.legacyFresh ?? null,
           },
         });
-        const browser = thumb ? await tx.deviceBrowser.create({ data: this.browserData(device.id, student.id, jwk!, thumb, bname, ctx) }) : null;
+        // After an admin reset or approved change the same browser comes back with its old key, whose
+        // (revoked) row still exists: move that row to the new device instead of adding a duplicate.
+        const browser = thumb
+          ? await tx.deviceBrowser.upsert({
+              where: { studentId_keyThumbprint: { studentId: student.id, keyThumbprint: thumb } },
+              update: { deviceId: device.id, revokedAt: null, refreshTokenHash: null, lastSeenAt: new Date(), userAgent: ctx.userAgent?.slice(0, 400), lastIp: ctx.ip, name: bname },
+              create: this.browserData(device.id, student.id, jwk!, thumb, bname, ctx),
+            })
+          : null;
         if (!student.deviceId && device.legacyId) await tx.user.update({ where: { id: student.id }, data: { deviceId: device.legacyId } });
         await tx.deviceHistory.create({
           data: { studentId: student.id, deviceFingerprint: device.id, action: 'REGISTERED', ipAddress: ctx.ip, browser: ctx.userAgent },

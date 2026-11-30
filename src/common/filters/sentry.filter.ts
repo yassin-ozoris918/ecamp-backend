@@ -61,7 +61,9 @@ export class SentryFilter implements ExceptionFilter {
     });
 
     // Determine standard response message and extra fields
-    let message = exception.message || 'Internal server error';
+    // Unexpected errors (database, code bugs) are logged to Sentry above; their text can contain table
+    // and column names, so users only get a generic message.
+    let message: any = exception instanceof HttpException ? exception.message : 'Internal server error';
     let extraFields: Record<string, any> = {};
 
     if (exception instanceof HttpException) {

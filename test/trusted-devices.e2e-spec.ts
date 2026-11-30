@@ -232,6 +232,20 @@ describe('Trusted devices (e2e)', () => {
     await login(demo.email, undefined, CHROME, '').expect(200);
   });
 
+  it('after an admin reset, the same browser signs in again (its old key is reused, not duplicated)', async () => {
+    const s = await makeStudent('gina');
+    const b = new FakeBrowser(CHROME);
+    await login(s.email, b.device('login', LAPTOP), CHROME).expect(200);
+    await http().post(`/admin/devices/students/${s.id}/reset`).set('Authorization', `Bearer ${adminToken}`).expect(201);
+    const again = await login(s.email, b.device('login', LAPTOP), CHROME).expect(200);
+    expect(decode(again.body.accessToken).bid).toBeTruthy();
+    expect(await prisma.deviceBrowser.count({ where: { studentId: s.id } })).toBe(1);
+    expect(await prisma.deviceBrowser.count({ where: { studentId: s.id, revokedAt: null } })).toBe(1);
+    // The browser is attached to the newly linked device
+    const dev = await prisma.studentDevice.findFirst({ where: { studentId: s.id, status: 'ACTIVE' } });
+    expect((await prisma.deviceBrowser.findFirst({ where: { studentId: s.id } }))?.deviceId).toBe(dev!.id);
+  });
+
   it('one device streaming at a time', async () => {
     const s = await makeStudent('frank');
     const course = await prisma.course.create({ data: { title: `C ${tag}` } });
