@@ -4,6 +4,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { emailWhere } from '../common/utils/email';
 import { Role } from '@prisma/client';
 
 @Injectable()
@@ -29,8 +30,8 @@ export class CertificatesService {
     });
     if (!course) throw new NotFoundException('Course not found');
 
-    const student = await this.prisma.user.findUnique({
-      where: { email: studentEmail },
+    const student = await this.prisma.user.findFirst({
+      where: emailWhere(studentEmail),
     });
     if (!student)
       throw new NotFoundException('Student not found with this email.');

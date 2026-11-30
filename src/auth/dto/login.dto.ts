@@ -1,8 +1,11 @@
 import { IsEmail, IsNotEmpty, IsOptional, IsString, IsObject } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { normalizeEmail } from '../../common/utils/email';
 
 export class LoginDto {
   @IsNotEmpty()
   @IsEmail()
+  @Transform(({ value }) => normalizeEmail(value))
   email: string;
 
   @IsNotEmpty()

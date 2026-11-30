@@ -6,6 +6,7 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { emailWhere } from '../common/utils/email';
 import { CreateCourseDto } from './dto/create-course.dto';
 import { Role } from '@prisma/client';
 import { validateCourseTargeting, validateCourseTargetingAsync } from '../common/utils/segmentation-validation.util';
@@ -576,8 +577,8 @@ export class CoursesService {
 
   async transferOwnership(courseId: string, newOwnerEmail: string) {
     // Only admins call this (controller will enforce @Roles(Role.ADMIN))
-    const userToAdd = await this.prisma.user.findUnique({
-      where: { email: newOwnerEmail },
+    const userToAdd = await this.prisma.user.findFirst({
+      where: emailWhere(newOwnerEmail),
     });
     if (
       !userToAdd ||

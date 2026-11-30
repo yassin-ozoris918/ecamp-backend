@@ -38,7 +38,9 @@ type ActiveDevice = StudentDevice & { browsers: DeviceBrowser[] };
  *
  * - First sign-in: the device is linked to the account.
  * - Known browser (its private key signs a fresh challenge): allowed.
- * - New browser on the same machine (hardware details match): allowed and added, up to 3 browsers.
+ * - New browser on the same machine (hardware details match): allowed and added, up to 3 browsers;
+ *   after that, on a clear hardware match the browser unused the longest is replaced (incognito /
+ *   cleared data), and only a merely probable match needs an admin's approval.
  * - Different machine: blocked, with a short-lived token to request a device change.
  * - Students linked before this system (single hash): upgraded on their next sign-in.
  */
@@ -160,11 +162,21 @@ export class DeviceTrustService {
       return this.block(base, badProof ? 'bad_proof' : 'no_key_doubtful', score, registered, 'NEEDS_APPROVAL');
     }
 
+    // At the limit: on clearly the same machine, incognito windows and cleared browser data show up as
+    // new browsers, so sign out the browser unused the longest instead of locking the student out of
+    // their own device. A merely "probable" match still needs an admin's approval.
+    let replaced: DeviceBrowser | null = null;
     if (active.browsers.length >= MAX_BROWSERS_PER_DEVICE) {
-      return this.block(base, 'too_many_browsers', score, registered, 'NEEDS_APPROVAL');
+      if (score < MATCH_SAME) {
+        return this.block(base, 'too_many_browsers', score, registered, 'NEEDS_APPROVAL');
+      }
+      replaced = [...active.browsers].sort((a, b) => a.lastSeenAt.getTime() - b.lastSeenAt.getTime())[0];
     }
 
     const browser = await this.prisma.$transaction(async (tx) => {
+      if (replaced) {
+        await tx.deviceBrowser.update({ where: { id: replaced.id }, data: { revokedAt: new Date(), refreshTokenHash: null } });
+      }
       const b = await tx.deviceBrowser.upsert({
         where: { studentId_keyThumbprint: { studentId: student.id, keyThumbprint: thumb } },
         update: { deviceId: active.id, revokedAt: null, lastSeenAt: new Date(), userAgent: ctx.userAgent?.slice(0, 400), lastIp: ctx.ip, name: bname },
@@ -173,7 +185,9 @@ export class DeviceTrustService {
       await tx.studentDevice.update({ where: { id: active.id }, data: { lastSeenAt: new Date() } });
       return b;
     });
-    const reason = legacyMatch && cmp.score < MATCH_SAME ? 'legacy_match' : score >= MATCH_SAME ? 'hardware_match' : 'probable_match';
+    const reason = replaced
+      ? 'replaced_oldest_browser'
+      : legacyMatch && cmp.score < MATCH_SAME ? 'legacy_match' : score >= MATCH_SAME ? 'hardware_match' : 'probable_match';
     await this.record({ ...base, outcome: 'NEW_BROWSER', reason, matchScore: score, browserId: browser.id });
     return { deviceId: active.id, browserId: browser.id };
   }

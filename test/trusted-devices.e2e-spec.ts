@@ -128,9 +128,19 @@ describe('Trusted devices (e2e)', () => {
     // A phone → blocked
     await login(s.email, new FakeBrowser(ANDROID).device('login', PHONE), ANDROID).expect(403);
 
-    // A 4th browser on the laptop needs approval
-    const fourth = await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(403);
-    expect(fourth.body.reason).toBe('needs_approval');
+    // A 4th browser on clearly the same laptop (incognito, cleared data) → the browser unused the
+    // longest is signed out and replaced; the student is never locked out of their own laptop.
+    const lru = await prisma.deviceBrowser.findFirst({ where: { studentId: s.id, revokedAt: null }, orderBy: { lastSeenAt: 'asc' } });
+    const fourth = await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(200);
+    expect(decode(fourth.body.accessToken).bid).toBeTruthy();
+    expect(await prisma.deviceBrowser.count({ where: { studentId: s.id, revokedAt: null } })).toBe(3);
+    expect((await prisma.deviceBrowser.findUnique({ where: { id: lru!.id } }))?.revokedAt).not.toBeNull();
+    const attempt = await prisma.deviceLoginAttempt.findFirst({ where: { studentId: s.id }, orderBy: { createdAt: 'desc' } });
+    expect(attempt?.reason).toBe('replaced_oldest_browser');
+
+    // …but a 4th browser that only probably matches (other screen, other GPU) still needs approval
+    const probable = await login(s.email, new FakeBrowser(FIREFOX).device('login', LAPTOP_FIREFOX), FIREFOX).expect(403);
+    expect(probable.body.reason).toBe('needs_approval');
   });
 
   it('rejects forged and replayed proofs, and refresh without a valid proof', async () => {
@@ -249,8 +259,10 @@ describe('Trusted devices (e2e)', () => {
     expect(attempts.body.total).toBeGreaterThanOrEqual(3);
     const aliceId = alice.studentId;
     const detail = await http().get(`/admin/devices/students/${aliceId}`).set('Authorization', `Bearer ${adminToken}`).expect(200);
-    expect(detail.body.activeDevice.browsers).toHaveLength(3);
-    const edge = detail.body.activeDevice.browsers[1];
+    // 3 active browsers + the one replaced by the 4th sign-in on the same laptop.
+    expect(detail.body.activeDevice.browsers).toHaveLength(4);
+    expect(detail.body.activeDevice.browsers.filter((b: any) => !b.revokedAt)).toHaveLength(3);
+    const edge = detail.body.activeDevice.browsers.find((b: any) => !b.revokedAt && b.name !== 'Chrome') ?? detail.body.activeDevice.browsers.find((b: any) => !b.revokedAt);
     await http().post(`/admin/devices/browsers/${edge.id}/revoke`).set('Authorization', `Bearer ${adminToken}`).expect(201);
     const after = await http().get(`/admin/devices/students/${aliceId}`).set('Authorization', `Bearer ${adminToken}`).expect(200);
     expect(after.body.activeDevice.browsers.find((b: any) => b.id === edge.id).revokedAt).toBeTruthy();

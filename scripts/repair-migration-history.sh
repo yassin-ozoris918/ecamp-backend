@@ -23,6 +23,9 @@ DB="${DATABASE_URL:-$(grep -E '^DATABASE_URL=' .env | head -1 | cut -d= -f2- | t
 [ -n "$DB" ] || { echo "DATABASE_URL not found in .env"; exit 1; }
 export DATABASE_URL="$DB"
 PGURL="${DB%%\?*}"   # psql/pg_dump don't accept Prisma's ?schema=… parameter
+# Migrations up to this one are matched by the schema diff below and only recorded; newer ones
+# (added after this script) are applied normally by `migrate deploy` at the end.
+LAST_BASELINE=20261128090000_lecture_publish
 
 echo "== 1/7 Backup"
 command -v pg_dump >/dev/null || { echo "pg_dump is not installed (apt install postgresql-client). Stopping: no backup, no changes."; exit 1; }
@@ -55,8 +58,8 @@ else
   echo "applied."
 fi
 
-echo "== 5/7 Record every migration as applied"
-for m in $(ls -1 prisma/migrations | grep -vE '\.sql$|\.toml$'); do
+echo "== 5/7 Record every migration up to $LAST_BASELINE as applied"
+for m in $(ls -1 prisma/migrations | grep -vE '\.sql$|\.toml$' | awk -v last="$LAST_BASELINE" '$0 <= last'); do
   npx prisma migrate resolve --applied "$m" >/dev/null 2>&1 && echo "   recorded $m" || echo "   already recorded $m"
 done
 
@@ -86,7 +89,8 @@ SQL
 npx prisma db execute --file /tmp/ecamp-data.sql --schema prisma/schema.prisma
 echo "done."
 
-echo "== 7/7 Status"
+echo "== 7/7 Newer migrations, then status"
+npx prisma migrate deploy
 npx prisma migrate status || true
 echo
 echo "Finished. Backup kept at: $BACKUP"

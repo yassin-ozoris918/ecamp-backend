@@ -1,3 +1,5 @@
+import { Transform } from 'class-transformer';
+import { normalizeEmail } from '../../common/utils/email';
 import {
   IsEmail,
   IsNotEmpty,
@@ -29,6 +31,7 @@ export class RegisterDto {
 
   @IsNotEmpty({ message: 'auth.errors.emailRequired' })
   @IsEmail({}, { message: 'auth.errors.invalidEmail' })
+  @Transform(({ value }) => normalizeEmail(value))
   email: string;
 
   @IsNotEmpty({ message: 'auth.errors.passwordRequired' })

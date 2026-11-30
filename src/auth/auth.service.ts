@@ -4,6 +4,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { emailWhere } from '../common/utils/email';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { RegisterDto } from './dto/register.dto';
@@ -31,8 +32,8 @@ export class AuthService {
     await this.maintenancePolicy.validateRegistration();
 
     // 1. Check if user exists
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
+    const existingUser = await this.prisma.user.findFirst({
+      where: emailWhere(dto.email),
     });
 
     if (existingUser) {
@@ -188,9 +189,10 @@ export class AuthService {
   }
 
   async login(dto: LoginDto, ipAddress?: string, browser?: string, headerDeviceId?: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
+    // Exact (lowercase) match first; then any older account saved with capital letters.
+    const user =
+      (await this.prisma.user.findUnique({ where: { email: dto.email } })) ??
+      (await this.prisma.user.findFirst({ where: emailWhere(dto.email), orderBy: { createdAt: 'asc' } }));
 
     if (!user) throw new ForbiddenException('auth.errors.invalidCredentials');
 

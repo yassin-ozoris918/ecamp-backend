@@ -1,4 +1,6 @@
 import { IsBoolean, IsEnum, IsOptional, IsString, IsEmail } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { normalizeEmail } from '../../common/utils/email';
 import { Role, EducationLevel } from '@prisma/client';
 
 export class UpdateUserDto {
@@ -16,6 +18,7 @@ export class UpdateUserDto {
 
   @IsOptional()
   @IsEmail()
+  @Transform(({ value }) => normalizeEmail(value))
   email?: string;
 
   @IsOptional()
