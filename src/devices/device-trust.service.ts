@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { DeviceAttemptOutcome, Prisma, type StudentDevice, type DeviceBrowser } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { browserName, cleanSignals, compareSignals, describeDevice, MATCH_PROBABLE, MATCH_SAME, type DeviceSignals } from './device-signals';
+import { bestMatch, browserName, cleanSignals, compareSignals, describeDevice, MATCH_PROBABLE, MATCH_SAME, type DeviceSignals } from './device-signals';
 import { checkDeviceProof, cleanPublicJwk, clockError, keyThumbprint } from './device-proof';
 
 /** What the browser sends with sign-in, registration and login renewal. */
@@ -145,8 +145,10 @@ export class DeviceTrustService {
     }
 
     // ── Known browser ──
+    const live = active.browsers.filter((b) => !b.revokedAt);
+    const ownKey = thumb ? active.browsers.find((b) => b.keyThumbprint === thumb) : undefined;
     if (thumb) {
-      const known = active.browsers.find((b) => b.keyThumbprint === thumb);
+      const known = ownKey && !ownKey.revokedAt ? ownKey : undefined;
       if (known) {
         const cmp = compareSignals(signals, active.signals as unknown as DeviceSignals);
         await this.touch(active.id, known.id, ctx);
@@ -161,8 +163,8 @@ export class DeviceTrustService {
       }
     }
 
-    // ── New browser, or a browser that lost its key: compare the hardware ──
-    const cmp = compareSignals(signals, active.signals as unknown as DeviceSignals);
+    // ── New browser, a browser that lost its key, or one signed out earlier: compare the hardware ──
+    const cmp = bestMatch(signals, await this.referenceSignals(active));
     const legacyMatch = Boolean(active.legacyId && legacyValues.includes(active.legacyId));
     const score = legacyMatch ? Math.max(cmp.score, 0.9) : cmp.score;
     const registered = { label: active.label, kind: active.kind, since: active.createdAt };
@@ -184,12 +186,15 @@ export class DeviceTrustService {
     // At the limit: on clearly the same machine, incognito windows and cleared browser data show up as
     // new browsers, so sign out the browser unused the longest instead of locking the student out of
     // their own device. A merely "probable" match still needs an admin's approval.
+    // A browser that was already trusted on this device (its key says so) and was signed out to make
+    // room for another one comes back the same way, even on a merely probable hardware match.
+    const returning = Boolean(ownKey);
     let replaced: DeviceBrowser | null = null;
-    if (active.browsers.length >= MAX_BROWSERS_PER_DEVICE) {
-      if (score < MATCH_SAME) {
+    if (live.length >= MAX_BROWSERS_PER_DEVICE) {
+      if (score < MATCH_SAME && !returning) {
         return this.block(base, 'too_many_browsers', score, registered, 'NEEDS_APPROVAL');
       }
-      replaced = [...active.browsers].sort((a, b) => a.lastSeenAt.getTime() - b.lastSeenAt.getTime())[0];
+      replaced = [...live].sort((a, b) => a.lastSeenAt.getTime() - b.lastSeenAt.getTime())[0];
     }
 
     const browser = await this.prisma.$transaction(async (tx) => {
@@ -204,7 +209,9 @@ export class DeviceTrustService {
       await tx.studentDevice.update({ where: { id: active.id }, data: { lastSeenAt: new Date() } });
       return b;
     });
-    const reason = replaced
+    const reason = returning
+      ? 'returning_browser'
+      : replaced
       ? 'replaced_oldest_browser'
       : legacyMatch && cmp.score < MATCH_SAME ? 'legacy_match' : score >= MATCH_SAME ? 'hardware_match' : 'probable_match';
     await this.record({ ...base, outcome: 'NEW_BROWSER', reason, matchScore: score, browserId: browser.id });
@@ -258,12 +265,45 @@ export class DeviceTrustService {
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
 
+  /** The trusted device with all its browsers, including ones signed out to make room for others. */
   private activeDevice(studentId: string): Promise<ActiveDevice | null> {
     return this.prisma.studentDevice.findFirst({
       where: { studentId, status: 'ACTIVE' },
       orderBy: { createdAt: 'desc' },
-      include: { browsers: { where: { revokedAt: null } } },
+      include: { browsers: true },
     });
+  }
+
+  /**
+   * What this device looked like: when it was linked, and what its trusted browsers reported since
+   * (a browser proven by its key, or added on a clear hardware match). Never readings from a probable
+   * match, so the reference can't drift step by step towards another machine.
+   */
+  private async referenceSignals(active: ActiveDevice): Promise<DeviceSignals[]> {
+    const refs = [active.signals as unknown as DeviceSignals];
+    const ids = active.browsers.map((b) => b.id);
+    if (!ids.length) return refs;
+    const rows = await this.prisma.deviceLoginAttempt.findMany({
+      where: {
+        studentId: active.studentId,
+        browserId: { in: ids },
+        createdAt: { gte: active.createdAt },
+        OR: [{ outcome: 'ALLOWED', reason: { startsWith: 'known_browser' } }, { outcome: { in: ['BOUND', 'NEW_BROWSER'] }, matchScore: { gte: MATCH_SAME } }],
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+      select: { signals: true },
+    });
+    const seen = new Set([JSON.stringify(refs[0])]);
+    for (const r of rows) {
+      const s = cleanSignals(r.signals);
+      const k = JSON.stringify(s);
+      if (s && !seen.has(k)) {
+        seen.add(k);
+        refs.push(s);
+      }
+    }
+    return refs;
   }
 
   /** Old app versions send only the single-hash id. Same rule as before, recorded in the new log. */

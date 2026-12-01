@@ -310,6 +310,37 @@ describe('Trusted devices (e2e)', () => {
     await login(s.email, first.device('login', LAPTOP), CHROME).expect(200);
   });
 
+  it('a browser signed out to make room comes back without approval, even on a probable hardware match', async () => {
+    const s = await makeStudent('kate');
+    const firefox = new FakeBrowser(FIREFOX);
+    await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(200);
+    const ff = await login(s.email, firefox.device('login', LAPTOP_FIREFOX), FIREFOX).expect(200); // probable match, added
+    await login(s.email, new FakeBrowser(EDGE).device('login', LAPTOP), EDGE).expect(200);
+    await prisma.deviceBrowser.updateMany({ where: { id: decode(ff.body.accessToken).bid }, data: { lastSeenAt: new Date(Date.now() - 86400_000) } });
+    await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(200); // replaces Firefox
+    expect((await prisma.deviceBrowser.findUnique({ where: { id: decode(ff.body.accessToken).bid } }))?.revokedAt).not.toBeNull();
+
+    // Firefox comes back: its key proves it was trusted on this device → let in, not "needs approval"
+    const back = await login(s.email, firefox.device('login', LAPTOP_FIREFOX), FIREFOX).expect(200);
+    expect(decode(back.body.accessToken).bid).toBe(decode(ff.body.accessToken).bid);
+    expect(await prisma.deviceBrowser.count({ where: { studentId: s.id, revokedAt: null } })).toBe(3);
+    const attempt = await prisma.deviceLoginAttempt.findFirst({ where: { studentId: s.id }, orderBy: { createdAt: 'desc' } });
+    expect(attempt?.reason).toBe('returning_browser');
+  });
+
+  it('an Android tablet in "desktop site" mode is still the same tablet; the phone is not', async () => {
+    const s = await makeStudent('lina');
+    const TABLET = { ...PHONE, mobile: false, screen: '2000x1200', gpu: 'Mali-G52', gpuVendor: 'arm', model: 'SM-T505N' };
+    const TABLET_DESKTOP_MODE = { ...TABLET, os: 'Linux', platform: 'Linux', model: null };
+    const TAB_UA = 'Mozilla/5.0 (Linux; Android 13; SM-T505N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+    const DESKTOP_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+    await login(s.email, new FakeBrowser(TAB_UA).device('login', TABLET), TAB_UA).expect(200);
+    await login(s.email, new FakeBrowser(DESKTOP_UA).device('login', TABLET_DESKTOP_MODE), DESKTOP_UA).expect(200);
+    const blocked = await login(s.email, new FakeBrowser(ANDROID).device('login', PHONE), ANDROID).expect(403);
+    expect(blocked.body.detail).toBe('other_device');
+    expect(blocked.body.registeredDevice.label).toBe('Android tablet · SM-T505N');
+  });
+
   it('one device streaming at a time', async () => {
     const s = await makeStudent('frank');
     const course = await prisma.course.create({ data: { title: `C ${tag}` } });

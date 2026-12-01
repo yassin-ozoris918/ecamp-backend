@@ -1,4 +1,4 @@
-import { cleanSignals, compareSignals, describeDevice, MATCH_PROBABLE, MATCH_SAME, type DeviceSignals } from './device-signals';
+import { bestMatch, cleanSignals, compareSignals, describeDevice, MATCH_PROBABLE, MATCH_SAME, type DeviceSignals } from './device-signals';
 import { cleanPublicJwk, keyThumbprint } from './device-proof';
 
 const base: DeviceSignals = { v: 1, os: 'Windows', platform: 'Windows', mobile: false, cores: 8, memory: 8, screen: '1920x1080', colorDepth: 24, touch: 0, tz: 'Africa/Cairo', gpu: 'Intel Iris Xe Graphics', gpuVendor: 'intel', model: null };
@@ -20,7 +20,7 @@ describe('compareSignals', () => {
     expect(compareSignals(base, other).score).toBeLessThan(MATCH_PROBABLE);
     const phoneA = { ...base, os: 'Android', mobile: true, model: 'SM-A525F' };
     expect(compareSignals(phoneA, { ...phoneA, model: 'SM-S918B' }).hardMismatch).toBe('model');
-    expect(compareSignals(phoneA, { ...phoneA, mobile: false }).hardMismatch).toBe('form_factor');
+    expect(compareSignals(phoneA, { ...phoneA, mobile: false, model: null, screen: '1200x2000' }).hardMismatch).toBe('form_factor');
   });
 });
 
@@ -46,5 +46,34 @@ describe('cleanSignals / describeDevice', () => {
     const clean = cleanPublicJwk(k)!;
     expect(clean).not.toHaveProperty('d');
     expect(keyThumbprint(clean)).toBe(keyThumbprint({ ...clean }));
+  });
+});
+
+describe('Android tablets in "desktop site" mode', () => {
+  const tablet: DeviceSignals = { v: 1, os: 'Android', platform: 'Android', mobile: false, cores: 8, memory: 4, screen: '1200x2000', colorDepth: 24, touch: 5, tz: 'Africa/Cairo', gpu: 'Mali-G52', gpuVendor: 'arm', model: 'SM-T505N' };
+  const desktopMode: DeviceSignals = { ...tablet, os: 'Linux', platform: 'Linux', model: null };
+
+  it('is still the same Android tablet', () => {
+    expect(cleanSignals(desktopMode)!.os).toBe('Android');
+    const c = compareSignals(tablet, desktopMode);
+    expect(c.hardMismatch).toBeNull();
+    expect(c.score).toBeGreaterThanOrEqual(MATCH_SAME);
+  });
+
+  it('a real Linux computer or another phone is still different', () => {
+    const linuxPc = { ...base, os: 'Linux', platform: 'Linux', gpu: 'Mesa Intel UHD Graphics 620' };
+    expect(cleanSignals(linuxPc)!.os).toBe('Linux');
+    expect(compareSignals(tablet, linuxPc).hardMismatch).toBe('os');
+    const phone = { ...tablet, mobile: true, screen: '720x1600', model: null };
+    expect(compareSignals(tablet, phone).hardMismatch).toBe('form_factor');
+  });
+});
+
+describe('bestMatch', () => {
+  it('uses the closest trusted reading of the device', () => {
+    const updated = { ...base, gpu: 'Google SwiftShader', gpuVendor: 'other', screen: '1536x864' };
+    expect(compareSignals(updated, base).score).toBeLessThan(MATCH_SAME);
+    expect(bestMatch(updated, [base, { ...updated, cores: 8 }]).score).toBe(1);
+    expect(bestMatch({ ...base, os: 'macOS' }, [base]).hardMismatch).toBe('os');
   });
 });
