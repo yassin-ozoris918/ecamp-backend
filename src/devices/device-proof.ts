@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { createHash, createPublicKey, verify, type JsonWebKey } from 'crypto';
 
 /**
@@ -38,17 +39,37 @@ export function keyThumbprint(jwk: { crv: string; kty: string; x: string; y: str
   return createHash('sha256').update(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })).digest('base64url');
 }
 
-export function verifyDeviceProof(jwk: { kty: string; crv: string; x: string; y: string }, proof: unknown, purpose: string): boolean {
-  if (!proof || typeof proof !== 'object') return false;
+/**
+ * - `ok`: signed by this key, recent, never seen before.
+ * - `clock`: correctly signed by this key, but the computer's clock is off by more than 5 minutes.
+ *   That is the student's own browser with a wrong date/time, not an attack: the browser corrects its
+ *   clock from the server time and signs again.
+ * - `invalid`: wrong signature, malformed, or a replayed nonce.
+ */
+export type ProofCheck = 'ok' | 'clock' | 'invalid';
+
+export function checkDeviceProof(jwk: { kty: string; crv: string; x: string; y: string }, proof: unknown, purpose: string): ProofCheck {
+  if (!proof || typeof proof !== 'object') return 'invalid';
   const p = proof as Partial<DeviceProof>;
-  if (typeof p.ts !== 'number' || typeof p.nonce !== 'string' || typeof p.sig !== 'string') return false;
-  if (p.nonce.length < 16 || p.nonce.length > 64 || p.sig.length > 200) return false;
-  if (Math.abs(Date.now() - p.ts) > MAX_SKEW_MS) return false;
+  if (typeof p.ts !== 'number' || typeof p.nonce !== 'string' || typeof p.sig !== 'string') return 'invalid';
+  if (p.nonce.length < 16 || p.nonce.length > 64 || p.sig.length > 200) return 'invalid';
+  let signed = false;
   try {
     const key = createPublicKey({ key: jwk as JsonWebKey, format: 'jwk' });
-    const ok = verify('sha256', Buffer.from(`${purpose}|${p.ts}|${p.nonce}`), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(p.sig, 'base64url'));
-    return ok && rememberNonce(p.nonce);
+    signed = verify('sha256', Buffer.from(`${purpose}|${p.ts}|${p.nonce}`), { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(p.sig, 'base64url'));
   } catch {
-    return false;
+    return 'invalid';
   }
+  if (!signed) return 'invalid';
+  if (Math.abs(Date.now() - p.ts) > MAX_SKEW_MS) return 'clock';
+  return rememberNonce(p.nonce) ? 'ok' : 'invalid';
+}
+
+export function verifyDeviceProof(jwk: { kty: string; crv: string; x: string; y: string }, proof: unknown, purpose: string): boolean {
+  return checkDeviceProof(jwk, proof, purpose) === 'ok';
+}
+
+/** The browser's clock is wrong: it should re-sign using the server's time. Not counted as a failed check. */
+export function clockError() {
+  return new ForbiddenException({ message: 'auth.errors.deviceClock', code: 'DEVICE_CLOCK', serverTime: Date.now() });
 }

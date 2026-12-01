@@ -246,6 +246,70 @@ describe('Trusted devices (e2e)', () => {
     expect((await prisma.deviceBrowser.findFirst({ where: { studentId: s.id } }))?.deviceId).toBe(dev!.id);
   });
 
+  it('a computer with a wrong clock is asked to re-sign with the server time, not treated as another browser', async () => {
+    const s = await makeStudent('hana');
+    const b = new FakeBrowser(CHROME);
+    const first = await login(s.email, b.device('login', LAPTOP), CHROME).expect(200);
+    const bid = decode(first.body.accessToken).bid;
+
+    // Same browser, laptop clock 12 hours behind
+    const skewed = { signals: LAPTOP, key: { jwk: b.jwk, proof: b.proof('login', Date.now() - 12 * 3600_000) } };
+    const res = await login(s.email, skewed, CHROME).expect(403);
+    expect(res.body).toMatchObject({ code: 'DEVICE_CLOCK' });
+    expect(Math.abs(res.body.serverTime - Date.now())).toBeLessThan(60_000);
+    expect(await prisma.deviceLoginAttempt.count({ where: { studentId: s.id, reason: 'bad_proof' } })).toBe(0);
+
+    // The browser re-signs using the server time → recognised as the same browser
+    const again = await login(s.email, b.device('login', LAPTOP), CHROME).expect(200);
+    expect(decode(again.body.accessToken).bid).toBe(bid);
+
+    // Login renewal with a wrong clock gets the same answer instead of a sign-out
+    const r = await http()
+      .post('/auth/refresh')
+      .set('Authorization', `Bearer ${again.body.refreshToken}`)
+      .send({ device: { key: { proof: b.proof('refresh', Date.now() + 12 * 3600_000) } } })
+      .expect(403);
+    expect(r.body.code).toBe('DEVICE_CLOCK');
+
+    // Someone else's key with a wrong clock is still just a stranger
+    const stranger = new FakeBrowser(CHROME);
+    const forged = { signals: LAPTOP, key: { jwk: b.jwk, proof: stranger.proof('login', Date.now() - 12 * 3600_000) } };
+    expect((await login(s.email, forged, CHROME).expect(403)).body.code).toBe('UNRECOGNIZED_DEVICE');
+  });
+
+  it('tells the student why: other device, similar device, or unverified browser', async () => {
+    const s = await makeStudent('ivy');
+    await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(200);
+    expect((await login(s.email, new FakeBrowser(CHROME).device('login', OTHER_LAPTOP), CHROME).expect(403)).body.detail).toBe('other_device');
+    expect((await login(s.email, new FakeBrowser(ANDROID).device('login', PHONE), ANDROID).expect(403)).body.detail).toBe('other_device');
+    // Proof signed by a different key than the one sent
+    const b = new FakeBrowser(CHROME);
+    const bad = { signals: LAPTOP, key: { jwk: b.jwk, proof: new FakeBrowser(CHROME).proof('login') } };
+    expect((await login(s.email, bad, CHROME).expect(403)).body.detail).toBe('unverified_browser');
+    // Fill the 3 browsers, then a merely similar machine
+    await login(s.email, new FakeBrowser(EDGE).device('login', LAPTOP), EDGE).expect(200);
+    await login(s.email, new FakeBrowser(FIREFOX).device('login', LAPTOP), FIREFOX).expect(200);
+    expect((await login(s.email, new FakeBrowser(FIREFOX).device('login', LAPTOP_FIREFOX), FIREFOX).expect(403)).body.detail).toBe('similar_device');
+  });
+
+  it('a browser replaced by another one on the same device is told to just sign in again', async () => {
+    const s = await makeStudent('jill');
+    const first = new FakeBrowser(CHROME);
+    const firstLogin = await login(s.email, first.device('login', LAPTOP), CHROME).expect(200);
+    await login(s.email, new FakeBrowser(EDGE).device('login', LAPTOP), EDGE).expect(200);
+    await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(200);
+    await prisma.deviceBrowser.updateMany({ where: { id: decode(firstLogin.body.accessToken).bid }, data: { lastSeenAt: new Date(Date.now() - 86400_000) } });
+    await login(s.email, new FakeBrowser(CHROME).device('login', LAPTOP), CHROME).expect(200); // 4th → replaces the first
+    const r = await http()
+      .post('/auth/refresh')
+      .set('Authorization', `Bearer ${firstLogin.body.refreshToken}`)
+      .send({ device: { key: { proof: first.proof('refresh') } } })
+      .expect(403);
+    expect(r.body.code).toBe('BROWSER_SIGNED_OUT');
+    // …and signing in again from it works (it replaces the next least-used browser)
+    await login(s.email, first.device('login', LAPTOP), CHROME).expect(200);
+  });
+
   it('one device streaming at a time', async () => {
     const s = await makeStudent('frank');
     const course = await prisma.course.create({ data: { title: `C ${tag}` } });

@@ -4,7 +4,7 @@ import { JwtService } from '@nestjs/jwt';
 import { DeviceAttemptOutcome, Prisma, type StudentDevice, type DeviceBrowser } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { browserName, cleanSignals, compareSignals, describeDevice, MATCH_PROBABLE, MATCH_SAME, type DeviceSignals } from './device-signals';
-import { cleanPublicJwk, keyThumbprint, verifyDeviceProof } from './device-proof';
+import { checkDeviceProof, cleanPublicJwk, clockError, keyThumbprint } from './device-proof';
 
 /** What the browser sends with sign-in, registration and login renewal. */
 export interface DeviceInput {
@@ -32,6 +32,13 @@ export const MAX_BROWSERS_PER_DEVICE = 3;
 const ATTEMPT_RETENTION_DAYS = 90;
 
 type ActiveDevice = StudentDevice & { browsers: DeviceBrowser[] };
+
+/** Plain reason for the sign-in page, from the internal reason code. */
+export function studentDetail(reason: string): 'other_device' | 'similar_device' | 'unverified_browser' {
+  if (reason === 'too_many_browsers') return 'similar_device';
+  if (reason === 'bad_proof' || reason === 'no_key_doubtful') return 'unverified_browser';
+  return 'other_device';
+}
 
 /**
  * Decides whether a student may use the device they're signing in from.
@@ -68,7 +75,11 @@ export class DeviceTrustService {
     const desc = describeDevice(signals, ctx.userAgent);
     const bname = browserName(ctx.userAgent);
     const jwk = cleanPublicJwk(input?.key?.jwk);
-    const proofOk = Boolean(jwk && verifyDeviceProof(jwk, input?.key?.proof, purpose));
+    const proofCheck = jwk ? checkDeviceProof(jwk, input?.key?.proof, purpose) : null;
+    // A correctly signed proof from a computer whose clock is wrong: ask the browser to re-sign with the
+    // server's time (done automatically) instead of treating the student's own browser as a stranger.
+    if (proofCheck === 'clock') throw clockError();
+    const proofOk = proofCheck === 'ok';
     const thumb = jwk && proofOk ? keyThumbprint(jwk) : null;
     const legacyValues = [input?.legacyId, input?.legacyFresh, ctx.headerDeviceId].filter((v): v is string => typeof v === 'string' && v.length > 0);
     const base = {
@@ -203,11 +214,21 @@ export class DeviceTrustService {
   /** Login renewal for a token tied to a browser: the browser must still be trusted and sign a fresh challenge. */
   async checkRefresh(studentId: string, browserId: string, input: DeviceInput | undefined, ctx: DeviceContext): Promise<DeviceBrowser> {
     const browser = await this.prisma.deviceBrowser.findFirst({
-      where: { id: browserId, studentId, revokedAt: null, device: { status: 'ACTIVE' } },
+      where: { id: browserId, studentId },
+      include: { device: { select: { status: true } } },
     });
-    if (!browser) throw new ForbiddenException({ message: 'auth.errors.deviceRevoked', code: 'DEVICE_REVOKED' });
+    if (!browser || browser.device.status !== 'ACTIVE') {
+      throw new ForbiddenException({ message: 'auth.errors.deviceRevoked', code: 'DEVICE_REVOKED' });
+    }
+    if (browser.revokedAt) {
+      // The device is still linked; only this browser was signed out (another browser on the same device
+      // took its place, or an admin removed it). Signing in again on the same device works.
+      throw new ForbiddenException({ message: 'auth.errors.browserSignedOut', code: 'BROWSER_SIGNED_OUT' });
+    }
     const jwk = cleanPublicJwk(safeJson(browser.publicKey));
-    if (!jwk || !verifyDeviceProof(jwk, input?.key?.proof, 'refresh')) {
+    const check = jwk ? checkDeviceProof(jwk, input?.key?.proof, 'refresh') : 'invalid';
+    if (check === 'clock') throw clockError();
+    if (check !== 'ok') {
       throw new ForbiddenException({ message: 'auth.errors.deviceProofFailed', code: 'DEVICE_PROOF_FAILED' });
     }
     await this.touch(browser.deviceId, browser.id, ctx);
@@ -283,6 +304,9 @@ export class DeviceTrustService {
       message: 'auth.errors.unrecognizedDevice',
       code: 'UNRECOGNIZED_DEVICE',
       reason: outcome === 'NEEDS_APPROVAL' ? 'needs_approval' : 'other_device',
+      // What the student is told: another device, a device that only looks similar to theirs, or a
+      // browser that couldn't prove it's one they used before.
+      detail: studentDetail(reason),
       registeredDevice: { label: registered.label, kind: registered.kind, since: registered.since },
       changeToken,
       pendingRequest: Boolean(pending),
