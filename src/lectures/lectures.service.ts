@@ -3,6 +3,8 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateLectureDto } from './dto/create-lecture.dto';
@@ -16,6 +18,8 @@ import {
 } from '../notifications/content-notification-outbox';
 import { filterUnreferencedUrls } from '../common/storage-refs';
 import { CloudflareService } from '../cloudflare/cloudflare.service';
+import { AmaanService } from '../amaan/amaan.service';
+import { amaanUidFromRef, amaanWatermarkId, isAmaanRef } from '../amaan/amaan-ref';
 import { ViewLimitService } from '../sessions/view-limit.service';
 
 @Injectable()
@@ -24,7 +28,19 @@ export class LecturesService {
     private prisma: PrismaService,
     private cloudflareService: CloudflareService,
     private viewLimitService: ViewLimitService,
+    @Optional() private amaanService?: AmaanService,
   ) {}
+
+  /** Amaan video: a fresh one-time playback code, watermarked with the viewer's code. */
+  private async amaanPlayback(videoUrl: string, viewerId: string, playbackSessionId: string) {
+    const uid = amaanUidFromRef(videoUrl);
+    if (!uid) throw new NotFoundException('Video not found for this session');
+    if (!this.amaanService?.isConfigured()) {
+      throw new ServiceUnavailableException('The secure video service is not available right now.');
+    }
+    const { otp, playbackInfo } = await this.amaanService.generateOtp(uid, amaanWatermarkId(viewerId));
+    return { provider: 'AMAAN' as const, otp, playbackInfo, playbackSessionId };
+  }
 
   // Verifies the user is assigned to this specific course
   private async verifyCourseOwnership(
@@ -232,7 +248,8 @@ export class LecturesService {
         } catch (error) {
           console.error('Failed to delete video from Cloudflare Stream', error);
         }
-      } else {
+      } else if (!isAmaanRef(url)) {
+        // Amaan videos live in the Amaan account (no delete API): nothing to remove from R2.
         urlsToDelete.push(url);
       }
     }
@@ -423,6 +440,7 @@ export class LecturesService {
       // Instructor bypasses all time limits and view limits
       let videoId = session.videoUrl;
       if (!videoId) throw new NotFoundException('Video not found');
+      if (isAmaanRef(videoId)) return this.amaanPlayback(videoId, studentId, 'instructor-bypass');
       
       if (
         videoId.startsWith('/uploads/') || 
@@ -502,7 +520,10 @@ export class LecturesService {
     );
 
     let videoId = session.videoUrl;
-    
+
+    // Amaan (encrypted) video: one-time code instead of a URL.
+    if (isAmaanRef(videoId)) return this.amaanPlayback(videoId, studentId, playbackSessionId);
+
     // If it's a direct video URL (R2, S3, HTTP/HTTPS MP4/WebM video, YouTube, or local /uploads/), return it directly
     if (
       videoId.startsWith('/uploads/') || 

@@ -1,4 +1,5 @@
 import {
+  Optional,
   Injectable,
   NotFoundException,
   ForbiddenException,
@@ -12,10 +13,16 @@ import { Role } from '@prisma/client';
 import { validateCourseTargeting, validateCourseTargetingAsync } from '../common/utils/segmentation-validation.util';
 import { deleteNotificationsForCourse } from '../notifications/content-notification-outbox';
 import { filterUnreferencedUrls } from '../common/storage-refs';
+import { CloudflareService } from '../cloudflare/cloudflare.service';
+import { deleteStreamVideoIfUnused } from '../cloudflare/video-upload';
+import { isAmaanRef } from '../amaan/amaan-ref';
 import { PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 @Injectable()
 export class CoursesService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly cloudflareService?: CloudflareService,
+  ) {}
 
   private getStudentTargetingCondition(user: any) {
     if (user.educationLevel === 'HIGH_SCHOOL') {
@@ -668,6 +675,14 @@ export class CoursesService {
       deleteNotificationsForCourse(this.prisma, id),
     ]);
     urlsToDelete.splice(0, urlsToDelete.length, ...(await filterUnreferencedUrls(this.prisma, urlsToDelete)));
+
+    // Cloudflare Stream videos live outside R2: delete them through the Stream API.
+    const isStreamUrl = (url: string) => url.includes('cloudflarestream.com') || url.includes('videodelivery.net');
+    for (const url of urlsToDelete.filter(isStreamUrl)) {
+      await deleteStreamVideoIfUnused(this.prisma, this.cloudflareService, url);
+    }
+    // Amaan videos stay in the Amaan account (no delete API); never send them to R2.
+    urlsToDelete.splice(0, urlsToDelete.length, ...urlsToDelete.filter((u) => !isStreamUrl(u) && !isAmaanRef(u)));
 
     if (urlsToDelete.length > 0) {
       const bucketName = process.env.R2_BUCKET_NAME;

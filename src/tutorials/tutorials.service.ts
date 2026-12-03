@@ -74,6 +74,12 @@ export class TutorialsService {
     });
   }
 
+  async findTutorialOrFail(id: string) {
+    const video = await this.prisma.helpVideo.findUnique({ where: { id } });
+    if (!video) throw new NotFoundException('Help video not found');
+    return video;
+  }
+
   async updateTutorialVideoUrl(id: string, url: string) {
     return this.prisma.helpVideo.update({
       where: { id },

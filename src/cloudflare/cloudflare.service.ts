@@ -88,7 +88,7 @@ export class CloudflareService {
 
     try {
       const response = await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${accountId}/stream/direct_upload`,
+        `${this.apiBase()}/accounts/${accountId}/stream/direct_upload`,
         {
           method: 'POST',
           headers: {
@@ -132,6 +132,128 @@ export class CloudflareService {
     }
   }
 
+  private apiBase(): string {
+    return (
+      this.configService.get<string>('CLOUDFLARE_API_BASE_URL') ||
+      'https://api.cloudflare.com/client/v4'
+    ).replace(/\/+$/, '');
+  }
+
+  /**
+   * Creates a resumable (tus) Direct Creator Upload in Cloudflare Stream for a file of a known size.
+   * The browser then sends the file in chunks straight to the returned one-time URL (HEAD to learn
+   * how much arrived, PATCH to continue), so a dropped connection or a page reload resumes instead of
+   * starting over, and files larger than the 200 MB basic-upload limit work.
+   */
+  async createTusUpload(options: {
+    fileSize: number;
+    filename?: string;
+    maxDurationSeconds?: number;
+  }): Promise<{ uploadUrl: string; objectKey: string; assetUrl: string; expiresAt: string | null }> {
+    const accountId = this.configService.get<string>('CLOUDFLARE_ACCOUNT_ID');
+    const apiToken = this.getApiToken();
+    if (!accountId || !apiToken) {
+      throw new InternalServerErrorException(
+        'Cloudflare Stream credentials are not configured.',
+      );
+    }
+
+    const b64 = (v: string) => Buffer.from(v, 'utf8').toString('base64');
+    // Long uploads on slow connections: give the one-time URL 5.5 hours instead of Cloudflare's short default.
+    const expiry = new Date(Date.now() + 330 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const buildMetadata = (withExpiry: boolean) =>
+      [
+        `maxDurationSeconds ${b64(String(options.maxDurationSeconds ?? 14400))}`,
+        ...(this.hasSigningKeys() ? ['requiresignedurls'] : []),
+        ...(options.filename ? [`name ${b64(options.filename.slice(0, 200))}`] : []),
+        ...(withExpiry ? [`expiry ${b64(expiry)}`] : []),
+      ].join(',');
+
+    const create = (withExpiry: boolean) =>
+      fetch(`${this.apiBase()}/accounts/${accountId}/stream?direct_user=true`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          'Tus-Resumable': '1.0.0',
+          'Upload-Length': String(options.fileSize),
+          'Upload-Metadata': buildMetadata(withExpiry),
+        },
+      });
+
+    try {
+      let response = await create(true);
+      let usedExpiry = true;
+      if (response.status >= 400 && response.status < 500) {
+        // Never let the longer expiry be the reason an upload can't start: fall back to Cloudflare's default.
+        const body = await response.text().catch(() => '');
+        this.logger.warn(`Cloudflare Stream tus create rejected (${response.status}) with expiry, retrying without: ${body.slice(0, 300)}`);
+        response = await create(false);
+        usedExpiry = false;
+      }
+
+      const location = response.headers.get('location');
+      const uid =
+        response.headers.get('stream-media-id') ||
+        (location ? this.extractVideoUid(location.replace(/\?.*$/, '')) ?? this.extractUidFromAnyUrl(location) : null);
+
+      if (!response.ok || !location || !uid) {
+        const body = await response.text().catch(() => '');
+        this.logger.error(`Cloudflare Stream tus create failed (${response.status}): ${body.slice(0, 500)}`);
+        throw new InternalServerErrorException('Failed to initialize Cloudflare Stream upload.');
+      }
+
+      return {
+        uploadUrl: location,
+        objectKey: uid,
+        assetUrl: this.getEmbedUrl(uid),
+        expiresAt: usedExpiry ? expiry : null,
+      };
+    } catch (error) {
+      if (error instanceof InternalServerErrorException) throw error;
+      this.logger.error('Cloudflare Stream tus create error', error);
+      throw new InternalServerErrorException('Failed to communicate with Cloudflare Stream.');
+    }
+  }
+
+  private extractUidFromAnyUrl(url: string): string | null {
+    const match = url.match(/\/([a-f0-9]{32})(?:[/?]|$)/i);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  /**
+   * Upload/processing state of a Stream video: 'missing' if it does not exist (or can't be read),
+   * otherwise Cloudflare's status.state (pendingupload, downloading, queued, inprogress, ready, error).
+   */
+  async getVideoState(
+    videoIdOrUrl: string,
+  ): Promise<{ state: string; errorReason?: string }> {
+    const accountId = this.configService.get<string>('CLOUDFLARE_ACCOUNT_ID');
+    const apiToken = this.getApiToken();
+    const uid = this.extractVideoUid(videoIdOrUrl);
+    if (!accountId || !apiToken || !uid) return { state: 'missing' };
+
+    try {
+      const response = await fetch(`${this.apiBase()}/accounts/${accountId}/stream/${uid}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiToken}` },
+      });
+      if (!response.ok) return { state: 'missing' };
+      const data = (await response.json()) as {
+        success?: boolean;
+        result?: { uid?: string; status?: { state?: string; errorReasonText?: string; errReasonText?: string } };
+      };
+      if (!data?.success || !data.result?.uid) return { state: 'missing' };
+      const status = data.result.status || {};
+      return {
+        state: status.state || 'unknown',
+        errorReason: status.errorReasonText || status.errReasonText || undefined,
+      };
+    } catch (error) {
+      this.logger.error(`Cloudflare Stream state check failed for ${uid}`, error);
+      return { state: 'missing' };
+    }
+  }
+
   /**
    * Fallback upload of a video buffer from the backend directly to Cloudflare Stream.
    */
@@ -159,7 +281,7 @@ export class CloudflareService {
       }
 
       const response = await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${accountId}/stream`,
+        `${this.apiBase()}/accounts/${accountId}/stream`,
         {
           method: 'POST',
           headers: {
@@ -207,7 +329,7 @@ export class CloudflareService {
 
     try {
       const response = await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${accountId}/stream/${uid}`,
+        `${this.apiBase()}/accounts/${accountId}/stream/${uid}`,
         {
           method: 'GET',
           headers: {
@@ -237,7 +359,7 @@ export class CloudflareService {
 
     try {
       await fetch(
-        `https://api.cloudflare.com/client/v4/accounts/${accountId}/stream/${uid}`,
+        `${this.apiBase()}/accounts/${accountId}/stream/${uid}`,
         {
           method: 'DELETE',
           headers: {

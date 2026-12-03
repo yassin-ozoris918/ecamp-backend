@@ -23,9 +23,18 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { Role } from '@prisma/client';
 import type { RequestWithUser } from '../auth/interfaces/request-with-user.interface';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { videoFileFilter, UPLOAD_LIMITS, MIME_TYPES } from '../common/config/upload.config';
+import { videoFileFilter } from '../common/config/upload.config';
 import { StorageService } from '../storage/storage.service';
 import { CloudflareService } from '../cloudflare/cloudflare.service';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  SERVER_FALLBACK_VIDEO_LIMIT,
+  deleteStreamVideoIfUnused,
+  initVideoUpload,
+  validateVideoInit,
+  verifyCompletedVideoUpload,
+} from '../cloudflare/video-upload';
+import type { VideoUploadInitBody } from '../cloudflare/video-upload';
 
 @UseGuards(AuthGuard('jwt'), RolesGuard)
 @Controller('tutorials')
@@ -33,6 +42,7 @@ export class TutorialsController {
   constructor(
     private readonly tutorialsService: TutorialsService,
     private readonly storageService: StorageService,
+    private readonly prisma: PrismaService,
     @Optional() private readonly cloudflareService?: CloudflareService,
   ) {}
 
@@ -76,8 +86,12 @@ export class TutorialsController {
 
   @Roles(Role.ADMIN)
   @Delete(':id')
-  deleteTutorial(@Param('id', ParseUUIDPipe) id: string) {
-    return this.tutorialsService.deleteTutorial(id);
+  async deleteTutorial(@Param('id', ParseUUIDPipe) id: string) {
+    const deleted = await this.tutorialsService.deleteTutorial(id);
+    if (deleted?.sourceType === 'CLOUDFLARE') {
+      await deleteStreamVideoIfUnused(this.prisma, this.cloudflareService, deleted.cloudflareId);
+    }
+    return deleted;
   }
 
   // Upload Endpoints
@@ -85,39 +99,11 @@ export class TutorialsController {
   @Post(':id/video/upload/init')
   async initUpload(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: { filename: string; mimetype: string; fileSize: number },
+    @Body() body: VideoUploadInitBody,
   ) {
-    if (!body.filename || !body.mimetype || typeof body.fileSize !== 'number') {
-      throw new BadRequestException('Filename, mimetype, and fileSize are required.');
-    }
-    if (!(MIME_TYPES.VIDEO as readonly string[]).includes(body.mimetype)) {
-      throw new BadRequestException(`Unsupported MIME type.`);
-    }
-    if (body.fileSize > UPLOAD_LIMITS.VIDEO) {
-      throw new BadRequestException(`File size exceeds limit.`);
-    }
-
-    if (this.cloudflareService?.isConfigured()) {
-      const { uploadUrl, objectKey, assetUrl } =
-        await this.cloudflareService.createDirectUploadUrl({
-          filename: body.filename,
-        });
-      return {
-        uploadUrl,
-        objectKey,
-        assetUrl,
-        provider: 'CLOUDFLARE_STREAM',
-        expiresIn: 3600,
-      };
-    }
-
-    const { uploadUrl, objectKey, assetUrl } = await this.storageService.generatePresignedUrl(
-      'videos',
-      body.filename,
-      body.mimetype,
-      body.fileSize,
-    );
-    return { uploadUrl, objectKey, assetUrl, provider: 'R2', expiresIn: 3600 };
+    validateVideoInit(body);
+    await this.tutorialsService.findTutorialOrFail(id);
+    return initVideoUpload(this.cloudflareService, this.storageService, body);
   }
 
   @Roles(Role.ADMIN)
@@ -126,30 +112,33 @@ export class TutorialsController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: { objectKey: string; assetUrl: string },
   ) {
-    if (!body.objectKey || !body.assetUrl) {
-      throw new BadRequestException('Object key and asset URL required.');
+    const previous = await this.tutorialsService.findTutorialOrFail(id);
+    const videoUrl = await verifyCompletedVideoUpload(this.cloudflareService, this.storageService, body);
+    const updated = await this.tutorialsService.updateTutorialVideoUrl(id, videoUrl);
+    if (previous.cloudflareId && previous.cloudflareId !== videoUrl) {
+      await deleteStreamVideoIfUnused(this.prisma, this.cloudflareService, previous.cloudflareId);
     }
+    return updated;
+  }
 
-    const isCloudflareStream =
-      this.cloudflareService?.isConfigured() &&
-      (Boolean(this.cloudflareService.extractVideoUid(body.objectKey)) ||
-        body.assetUrl.includes('cloudflarestream.com'));
-
-    const exists = isCloudflareStream
-      ? await this.cloudflareService!.verifyVideoExists(body.objectKey)
-      : await this.storageService.verifyR2Object(body.objectKey);
-
-    if (!exists) {
-      throw new BadRequestException('File not found in storage.');
-    }
-    return this.tutorialsService.updateTutorialVideoUrl(id, body.assetUrl);
+  /** Cancelled upload: delete the half-uploaded Stream video so it doesn't linger in the account. */
+  @Roles(Role.ADMIN)
+  @Post(':id/video/upload/abort')
+  async abortUpload(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { objectKey?: string },
+  ) {
+    await this.tutorialsService.findTutorialOrFail(id);
+    const uid = typeof body?.objectKey === 'string' ? this.cloudflareService?.extractVideoUid(body.objectKey) : null;
+    const deleted = uid ? await deleteStreamVideoIfUnused(this.prisma, this.cloudflareService, uid) : false;
+    return { deleted };
   }
 
   @Roles(Role.ADMIN)
   @Post(':id/upload-video')
   @UseInterceptors(
     FileInterceptor('video', {
-      limits: { fileSize: UPLOAD_LIMITS.VIDEO },
+      limits: { fileSize: SERVER_FALLBACK_VIDEO_LIMIT },
       fileFilter: videoFileFilter,
     }),
   )
@@ -160,6 +149,7 @@ export class TutorialsController {
     if (!file) {
       throw new BadRequestException('No video file uploaded.');
     }
+    const previous = await this.tutorialsService.findTutorialOrFail(id);
     const videoUrl = this.cloudflareService?.isConfigured()
       ? await this.cloudflareService.uploadVideoBuffer(
           file.buffer,
@@ -167,7 +157,11 @@ export class TutorialsController {
           file.mimetype,
         )
       : await this.storageService.uploadFile(file, 'videos');
-    return this.tutorialsService.updateTutorialVideoUrl(id, videoUrl);
+    const updated = await this.tutorialsService.updateTutorialVideoUrl(id, videoUrl);
+    if (previous.cloudflareId && previous.cloudflareId !== videoUrl) {
+      await deleteStreamVideoIfUnused(this.prisma, this.cloudflareService, previous.cloudflareId);
+    }
+    return updated;
   }
 
   // --- Student Endpoints ---

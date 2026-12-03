@@ -56,6 +56,7 @@ import { ExamsModule } from './exams/exams.module';
 import { AiModule } from './ai/ai.module';
 import { StorageModule } from './storage/storage.module';
 import { CloudflareModule } from './cloudflare/cloudflare.module';
+import { AmaanModule } from './amaan/amaan.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { ContentOrganizerModule } from './content-organizer/content-organizer.module';
 import { AnalyticsModule } from './analytics/analytics.module';
@@ -180,6 +181,7 @@ import { SupportBotModule } from './support-bot/support-bot.module';
     AiModule,
     StorageModule,
     CloudflareModule,
+    AmaanModule,
     NotificationsModule,
     ContentOrganizerModule,
     AnalyticsModule,

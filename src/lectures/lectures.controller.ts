@@ -12,6 +12,7 @@ import {
   UseInterceptors,
   UploadedFile,
   BadRequestException,
+  Header,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { imageFileFilter, UPLOAD_LIMITS } from '../common/config/upload.config';
@@ -52,6 +53,7 @@ export class LecturesController {
   @Roles(Role.STUDENT, Role.INSTRUCTOR)
   @UseGuards(DeviceRestrictionGuard)
   @Get('sessions/:id/stream-token')
+  @Header('Cache-Control', 'no-store') // one-time playback codes must never be cached
   getSecureStreamToken(@Param('id') id: string, @Req() req: RequestWithUser) {
     const user = req.user;
     return this.lecturesService.getSecureStreamToken(id, user.sub, user.role, user.bid);
