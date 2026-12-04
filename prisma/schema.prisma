@@ -165,6 +165,8 @@ model User {
   xp          Int       @default(0)
   streakDays  Int       @default(0)
   lastLoginAt DateTime?
+  // The student chose not to appear on the leaderboard (they still see their own rank privately).
+  hideFromLeaderboard Boolean @default(false)
 
   // Soft Delete
   deletedAt DateTime?

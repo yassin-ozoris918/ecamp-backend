@@ -133,9 +133,14 @@ export class GamificationService {
     }
   }
 
+  /**
+   * Students ranked by XP. Students who chose to hide themselves are left out for every viewer,
+   * so neither their name nor their account appears here. (Admin screens still list everyone.)
+   */
   async getLeaderboard(limit = 50) {
+    const take = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
     return this.prisma.user.findMany({
-      where: { role: 'STUDENT' },
+      where: { role: 'STUDENT', hideFromLeaderboard: false },
       select: {
         id: true,
         fullName: true,
@@ -144,8 +149,18 @@ export class GamificationService {
         profilePictureUrl: true,
       },
       orderBy: { xp: 'desc' },
-      take: limit,
+      take,
     });
+  }
+
+  /** Turn "hide me from the leaderboard" on or off for this student. */
+  async setLeaderboardVisibility(userId: string, hideFromLeaderboard: boolean) {
+    const user = await this.prisma.user.update({
+      where: { id: userId },
+      data: { hideFromLeaderboard },
+      select: { hideFromLeaderboard: true },
+    });
+    return { hideFromLeaderboard: user.hideFromLeaderboard };
   }
 
   async getMyStats(userId: string) {
@@ -154,12 +169,15 @@ export class GamificationService {
       select: {
         xp: true,
         streakDays: true,
+        hideFromLeaderboard: true,
         badges: { include: { badge: true } },
       },
     });
 
+    // Rank among the students who appear on the leaderboard, so it matches the list. A hidden
+    // student still gets the place they would have (only they see it).
     const rankQuery = await this.prisma.user.count({
-      where: { role: 'STUDENT', xp: { gt: user?.xp || 0 } },
+      where: { role: 'STUDENT', hideFromLeaderboard: false, xp: { gt: user?.xp || 0 } },
     });
 
     // Distinct courses the student has (full-course access or at least one lecture of it) — the
@@ -187,6 +205,7 @@ export class GamificationService {
       xp: user?.xp || 0,
       streakDays: user?.streakDays || 0,
       rank: rankQuery + 1,
+      hideFromLeaderboard: user?.hideFromLeaderboard ?? false,
       badges: user?.badges.map((b) => b.badge) || [],
       courseCount,
       completedCount,

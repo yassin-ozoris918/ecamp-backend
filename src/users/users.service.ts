@@ -51,6 +51,7 @@ export class UsersService {
       profilePictureUrl: user.profilePictureUrl,
       xp: user.xp,
       streak_days: user.streakDays,
+      hideFromLeaderboard: user.hideFromLeaderboard,
       is_active: user.isActive,
       phone_number: user.phoneNumber,
       parent_phone_number: user.parentPhoneNumber,
