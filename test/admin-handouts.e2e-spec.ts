@@ -95,6 +95,7 @@ describe('Admin: handouts-only access (e2e)', () => {
   });
 
   afterAll(async () => {
+    await prisma.auditLog.deleteMany({ where: { entityId: studentId } });
     await prisma.studentFileAccess.deleteMany({ where: { studentId } });
     await prisma.studentLectureAccess.deleteMany({ where: { studentId } });
     await prisma.studentCourseAccess.deleteMany({ where: { studentId } });
@@ -148,5 +149,29 @@ describe('Admin: handouts-only access (e2e)', () => {
       .set('Authorization', `Bearer ${studentToken}`)
       .send({ courseId })
       .expect(403);
+  });
+
+  it('records which admin gave, extended or removed access, for the student timeline', async () => {
+    await prisma.auditLog.deleteMany({ where: { entityId: studentId } });
+    await admin('grant-course', { courseId, validityDays: 30 }).expect(201);
+    await admin('remove-course', { courseId }).expect(201);
+    await admin('grant-lecture', { lectureId }).expect(201);
+    await admin('extend-lecture', { lectureId, extraDays: 5 }).expect(201);
+    await admin('remove-lecture', { lectureId }).expect(201);
+
+    const logs = await prisma.auditLog.findMany({ where: { entityId: studentId }, orderBy: { createdAt: 'asc' } });
+    expect(logs.map((l) => l.action)).toEqual([
+      'COURSE_ACCESS_GRANTED',
+      'COURSE_ACCESS_REMOVED',
+      'LECTURE_ACCESS_GRANTED',
+      'LECTURE_ACCESS_EXTENDED',
+      'LECTURE_ACCESS_REMOVED',
+    ]);
+    expect(logs.every((l) => l.userId === adminId)).toBe(true);
+    expect(logs[0].details).toBe(`Course: Mechanics ${suffix} | 30 days`);
+    expect(logs[4].details).toBe(`Lecture: Lecture 1 (Mechanics ${suffix})`);
+    // Removing sets the 1 Jan 1970 marker the admin pages show as "removed by an admin".
+    const ca = await prisma.studentCourseAccess.findFirst({ where: { studentId, courseId } });
+    expect(ca?.expiresAt?.getTime()).toBe(0);
   });
 });

@@ -120,18 +120,20 @@ export class AdminController {
   async grantLectureAccess(
     @Param('id') studentId: string,
     @Body('lectureId') lectureId: string,
-    @Body('validityDays') validityDays?: number,
+    @Body('validityDays') validityDays: number | undefined,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.grantLectureAccess(studentId, lectureId, validityDays);
+    return this.adminService.grantLectureAccess(studentId, lectureId, validityDays, req.user.sub);
   }
 
   @Post('users/:id/grant-course')
   async grantCourseAccess(
     @Param('id') studentId: string,
     @Body('courseId') courseId: string,
-    @Body('validityDays') validityDays?: number,
+    @Body('validityDays') validityDays: number | undefined,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.grantCourseAccess(studentId, courseId, validityDays);
+    return this.adminService.grantCourseAccess(studentId, courseId, validityDays, req.user.sub);
   }
 
   // Handouts only: the course files, as if the student redeemed a course-files code.
@@ -139,32 +141,36 @@ export class AdminController {
   async grantCourseFilesAccess(
     @Param('id') studentId: string,
     @Body('courseId') courseId: string,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.grantCourseFilesAccess(studentId, courseId);
+    return this.adminService.grantCourseFilesAccess(studentId, courseId, req.user.sub);
   }
 
   @Post('users/:id/remove-course-files')
   async removeCourseFilesAccess(
     @Param('id') studentId: string,
     @Body('courseId') courseId: string,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.removeCourseFilesAccess(studentId, courseId);
+    return this.adminService.removeCourseFilesAccess(studentId, courseId, req.user.sub);
   }
 
   @Post('users/:id/remove-lecture')
   async removeLectureAccess(
     @Param('id') studentId: string,
     @Body('lectureId') lectureId: string,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.removeLectureAccess(studentId, lectureId);
+    return this.adminService.removeLectureAccess(studentId, lectureId, req.user.sub);
   }
 
   @Post('users/:id/remove-course')
   async removeCourseAccess(
     @Param('id') studentId: string,
     @Body('courseId') courseId: string,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.removeCourseAccess(studentId, courseId);
+    return this.adminService.removeCourseAccess(studentId, courseId, req.user.sub);
   }
 
   // Relock a course for ALL students: everyone must redeem a new code to regain access.
@@ -204,8 +210,9 @@ export class AdminController {
     @Param('id') studentId: string,
     @Body('lectureId') lectureId: string,
     @Body('extraDays') extraDays: number,
+    @Req() req: RequestWithUser,
   ) {
-    return this.adminService.extendLectureExpiry(studentId, lectureId, extraDays);
+    return this.adminService.extendLectureExpiry(studentId, lectureId, extraDays, req.user.sub);
   }
 
   // --- PROGRESS & PERFORMANCE ---

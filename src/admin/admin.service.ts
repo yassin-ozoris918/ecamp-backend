@@ -1,6 +1,7 @@
 import { DeviceTrustService } from '../devices/device-trust.service';
 import {
   Injectable,
+  Logger,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
@@ -419,7 +420,7 @@ export class AdminService {
     return { message: 'Exam attempts reset successfully' };
   }
 
-  async grantLectureAccess(studentId: string, lectureId: string, validityDays?: number) {
+  async grantLectureAccess(studentId: string, lectureId: string, validityDays?: number, adminId?: string) {
     const expiresAt = validityDays
       ? new Date(Date.now() + validityDays * 86400000)
       : null;
@@ -442,23 +443,55 @@ export class AdminService {
       },
     });
 
+    await this.logAccessChange(adminId, studentId, 'LECTURE_ACCESS_GRANTED', { lectureId }, validityDays ? `${validityDays} days` : 'no end date');
     return { message: 'Lecture access granted successfully' };
   }
 
-  async removeLectureAccess(studentId: string, lectureId: string) {
-    await this.prisma.studentLectureAccess.updateMany({
+  // Removing access sets its end date to 1 Jan 1970; the admin pages show that as "removed by an admin".
+  async removeLectureAccess(studentId: string, lectureId: string, adminId?: string) {
+    const res = await this.prisma.studentLectureAccess.updateMany({
       where: { studentId, lectureId, },
       data: { expiresAt: new Date(0), deletedAt: null },
     });
+    if (res.count) await this.logAccessChange(adminId, studentId, 'LECTURE_ACCESS_REMOVED', { lectureId });
     return { message: 'Lecture access revoked successfully' };
   }
 
-  async removeCourseAccess(studentId: string, courseId: string) {
-    await this.prisma.studentCourseAccess.updateMany({
+  async removeCourseAccess(studentId: string, courseId: string, adminId?: string) {
+    const res = await this.prisma.studentCourseAccess.updateMany({
       where: { studentId, courseId },
       data: { expiresAt: new Date(0), deletedAt: null },
     });
+    if (res.count) await this.logAccessChange(adminId, studentId, 'COURSE_ACCESS_REMOVED', { courseId });
     return { message: 'Course access revoked successfully' };
+  }
+
+  /**
+   * Records who gave, extended or took away a student's access. Shown on the student's timeline under
+   * "Admin actions" (it reads AuditLog rows whose entityId is the student). Never blocks the change itself.
+   */
+  private async logAccessChange(
+    adminId: string | undefined,
+    studentId: string,
+    action: string,
+    target: { courseId?: string; lectureId?: string },
+    note?: string,
+  ) {
+    try {
+      let what = '';
+      if (target.lectureId) {
+        const l = await this.prisma.lecture.findUnique({ where: { id: target.lectureId }, select: { title: true, course: { select: { title: true } } } });
+        what = l ? `Lecture: ${l.title} (${l.course?.title ?? ''})` : `Lecture ${target.lectureId}`;
+      } else if (target.courseId) {
+        const c = await this.prisma.course.findUnique({ where: { id: target.courseId }, select: { title: true } });
+        what = c ? `Course: ${c.title}` : `Course ${target.courseId}`;
+      }
+      await this.prisma.auditLog.create({
+        data: { userId: adminId ?? null, action, entity: 'User', entityId: studentId, details: note ? `${what} | ${note}` : what },
+      });
+    } catch (e: any) {
+      new Logger(AdminService.name).warn(`Could not record ${action} for ${studentId}: ${e?.message ?? e}`);
+    }
   }
 
   /**
@@ -867,7 +900,7 @@ export class AdminService {
     }
   }
 
-  async extendLectureExpiry(studentId: string, lectureId: string, extraDays: number) {
+  async extendLectureExpiry(studentId: string, lectureId: string, extraDays: number, adminId?: string) {
     const access = await this.prisma.studentLectureAccess.findFirst({
       where: { studentId, lectureId, },
     });
@@ -885,6 +918,7 @@ export class AdminService {
       data: { expiresAt: newExpiry },
     });
 
+    await this.logAccessChange(adminId, studentId, 'LECTURE_ACCESS_EXTENDED', { lectureId }, `+${days} days, until ${newExpiry.toISOString().slice(0, 10)}`);
     return { message: `Lecture access extended by ${days} days`, expiresAt: newExpiry };
   }
 
@@ -1741,7 +1775,7 @@ export class AdminService {
         timestamp: al.createdAt,
         category: 'ADMIN_ACTION',
         action: al.action,
-        title: `Admin Action: ${al.action}`,
+        title: ACCESS_ACTION_TITLES[al.action] ?? `Admin Action: ${al.action}`,
         details: `By: ${al.user?.fullName || 'Admin'}${al.details ? ` | ${al.details}` : ''}`,
       });
     }
@@ -2183,7 +2217,7 @@ export class AdminService {
     };
   }
 
-  async grantCourseAccess(studentId: string, courseId: string, validityDays?: number) {
+  async grantCourseAccess(studentId: string, courseId: string, validityDays?: number, adminId?: string) {
     const course = await this.prisma.course.findUnique({ where: { id: courseId } });
     if (!course) throw new NotFoundException('Course not found');
 
@@ -2199,6 +2233,7 @@ export class AdminService {
       update: { activatedAt: new Date(), expiresAt },
       create: { studentId, courseId, activatedAt: new Date(), expiresAt },
     });
+    await this.logAccessChange(adminId, studentId, 'COURSE_ACCESS_GRANTED', { courseId }, validityDays ? `${validityDays} days` : 'no end date');
     return { message: 'Course access granted successfully' };
   }
 
@@ -2207,7 +2242,7 @@ export class AdminService {
    * course-files code: every file of the course opens, except files of lectures sold separately
    * (requiresOwnCode). Videos stay locked. No expiry, like the code.
    */
-  async grantCourseFilesAccess(studentId: string, courseId: string) {
+  async grantCourseFilesAccess(studentId: string, courseId: string, adminId?: string) {
     if (!courseId) throw new BadRequestException('courseId is required');
     const course = await this.prisma.course.findUnique({ where: { id: courseId }, select: { id: true, title: true } });
     if (!course) throw new NotFoundException('Course not found');
@@ -2232,16 +2267,18 @@ export class AdminService {
     await this.prisma.studentFileAccess.create({
       data: { studentId, courseId, source: 'ADMIN_GRANT' },
     });
+    await this.logAccessChange(adminId, studentId, 'HANDOUTS_ACCESS_GRANTED', { courseId });
     return { message: 'Handouts access granted successfully', alreadyHad: false };
   }
 
   /** Take back course-wide handouts access (from a course-files code or an admin grant). Single-file codes stay. */
-  async removeCourseFilesAccess(studentId: string, courseId: string) {
+  async removeCourseFilesAccess(studentId: string, courseId: string, adminId?: string) {
     if (!courseId) throw new BadRequestException('courseId is required');
     const res = await this.prisma.studentFileAccess.deleteMany({
       where: { studentId, courseId, attachmentId: null },
     });
     if (res.count === 0) throw new NotFoundException('This student has no handouts access for this course');
+    await this.logAccessChange(adminId, studentId, 'HANDOUTS_ACCESS_REMOVED', { courseId });
     return { message: 'Handouts access removed successfully' };
   }
 
@@ -2503,4 +2540,13 @@ export class AdminService {
   }
 }
 
-
+/** Plain titles for access changes on the student timeline. */
+const ACCESS_ACTION_TITLES: Record<string, string> = {
+  COURSE_ACCESS_GRANTED: 'Course access given by an admin',
+  COURSE_ACCESS_REMOVED: 'Course access removed by an admin',
+  LECTURE_ACCESS_GRANTED: 'Lecture access given by an admin',
+  LECTURE_ACCESS_REMOVED: 'Lecture access removed by an admin',
+  LECTURE_ACCESS_EXTENDED: 'Lecture access extended by an admin',
+  HANDOUTS_ACCESS_GRANTED: 'Handouts access given by an admin',
+  HANDOUTS_ACCESS_REMOVED: 'Handouts access removed by an admin',
+};
