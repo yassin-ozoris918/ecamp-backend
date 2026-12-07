@@ -51,8 +51,9 @@ export class AttachmentsController {
     @Query('search') search?: string,
     @Query('courseId') courseId?: string,
     @Query('accessFilter') accessFilter?: string,
+    @Query('include') include?: string,
   ) {
-    return this.attachmentsService.getFilesForStudent(req.user.sub, search, courseId, accessFilter);
+    return this.attachmentsService.getFilesForStudent(req.user.sub, search, courseId, accessFilter, include === 'groups');
   }
 
   @Get(':id/view')

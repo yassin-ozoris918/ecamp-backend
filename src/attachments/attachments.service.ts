@@ -6,6 +6,7 @@ import { CreateAttachmentDto } from './dto/create-attachment.dto';
 import { Role } from '@prisma/client';
 import { courseLevelAccessApplies, effectiveLectureAccess, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
 import { filterUnreferencedUrls } from '../common/storage-refs';
+import { findGroupFile, groupFileAccessChecker, loadGroupFiles, type GroupFile } from '../common/group-files';
 import {
   cancelPendingNotificationsForTarget,
   enqueueLectureMaterialNotification,
@@ -84,7 +85,12 @@ export class AttachmentsService {
       where: { id: attachmentId, deletedAt: null },
       include: { lecture: { include: { course: true } } },
     });
-    if (!attachment || !attachment.lecture || !attachment.lecture.courseId || !attachment.lecture.course) return false;
+    if (!attachment) {
+      // Not a lecture file: maybe a file added to a whole chapter or course.
+      const group = await findGroupFile(this.prisma, attachmentId);
+      return group ? this.hasGroupFileAccess(studentId, group) : false;
+    }
+    if (!attachment.lecture || !attachment.lecture.courseId || !attachment.lecture.course) return false;
     // Files of an unpublished lecture are hidden with it.
     if (!isLecturePublished(attachment.lecture)) return false;
 
@@ -128,7 +134,19 @@ export class AttachmentsService {
     return false;
   }
 
-  async getFilesForStudent(studentId: string, search?: string, courseId?: string, accessFilter?: string) {
+  /** A chapter or course file: the student must be eligible for the course and pass the group-file rule. */
+  private async hasGroupFileAccess(studentId: string, file: GroupFile): Promise<boolean> {
+    const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
+    if (!eligibleCourses.some((c) => c.id === file.courseId)) return false;
+    const check = await groupFileAccessChecker(this.prisma, studentId, [file.courseId]);
+    return check(file).accessStatus === 'UNLOCKED';
+  }
+
+  /**
+   * Files a student sees in the Files section. With `includeGroups`, files added to a whole chapter or
+   * course are listed too (scope CHAPTER / COURSE, lecture null); older app versions don't ask for them.
+   */
+  async getFilesForStudent(studentId: string, search?: string, courseId?: string, accessFilter?: string, includeGroups = false) {
     const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
     const eligibleCourseIds = eligibleCourses.map(c => c.id);
 
@@ -136,6 +154,8 @@ export class AttachmentsService {
       return [];
     }
     const filterCourseIds = courseId ? [courseId] : eligibleCourseIds;
+
+    const groupFiles = includeGroups ? await this.groupFilesForStudent(studentId, filterCourseIds, search, accessFilter) : [];
 
     const attachments = await this.prisma.attachment.findMany({
       where: {
@@ -161,7 +181,7 @@ export class AttachmentsService {
       orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }],
     });
 
-    if (attachments.length === 0) return [];
+    if (attachments.length === 0) return groupFiles;
 
     const lectureIds = Array.from(new Set(attachments.map(a => a.lectureId)));
     
@@ -237,7 +257,27 @@ export class AttachmentsService {
       };
     }).filter(Boolean);
 
-    return result;
+    return includeGroups ? [...groupFiles, ...result] : result;
+  }
+
+  private async groupFilesForStudent(studentId: string, courseIds: string[], search?: string, accessFilter?: string) {
+    const files = await loadGroupFiles(this.prisma, courseIds, search);
+    if (!files.length) return [];
+    const check = await groupFileAccessChecker(this.prisma, studentId, [...new Set(files.map((f) => f.courseId))]);
+    return files
+      .map((f) => ({
+        id: f.id,
+        title: f.title,
+        type: f.type,
+        scope: f.scope,
+        course: { id: f.courseId, title: f.courseTitle, type: f.courseType },
+        lecture: null,
+        chapter: f.chapter,
+        createdAt: f.createdAt,
+        ...check(f),
+        canDownload: this.resolveCanDownload(null, f.allowFileDownload),
+      }))
+      .filter((f) => !(accessFilter === 'UNLOCKED' && f.accessStatus === 'LOCKED') && !(accessFilter === 'LOCKED' && f.accessStatus === 'UNLOCKED'));
   }
 
   async getStudentAttachmentViewUrl(studentId: string, attachmentId: string, forceDownload = false) {
@@ -246,13 +286,8 @@ export class AttachmentsService {
       throw new ForbiddenException('You do not have access to this file.');
     }
 
-    const attachment = await this.prisma.attachment.findUnique({
-      where: { id: attachmentId, deletedAt: null },
-      include: { lecture: { select: { course: { select: { allowFileDownload: true } } } } },
-    });
-    if (!attachment) throw new NotFoundException('Attachment not found.');
-
-    const canDownload = this.resolveCanDownload(attachment.allowDownload, attachment.lecture?.course?.allowFileDownload);
+    const file = await this.fileForViewing(attachmentId);
+    const canDownload = this.resolveCanDownload(file.allowDownload, file.courseAllowsDownload);
     if (forceDownload && !canDownload) {
       throw new ForbiddenException('Downloading is disabled for this file. You can only view it online.');
     }
@@ -261,7 +296,21 @@ export class AttachmentsService {
     // Students must use the proxied stream endpoint instead.
     if (!canDownload) return null;
 
-    return this.storage.generatePresignedGetUrl(attachment.fileUrl, 300, forceDownload);
+    return this.storage.generatePresignedGetUrl(file.fileUrl, 300, forceDownload);
+  }
+
+  /** A lecture file, or a file added to a whole chapter or course (same viewer, same download rule). */
+  private async fileForViewing(id: string): Promise<{ fileUrl: string; title: string; allowDownload: boolean | null; courseAllowsDownload: boolean | null | undefined }> {
+    const attachment = await this.prisma.attachment.findUnique({
+      where: { id, deletedAt: null },
+      include: { lecture: { select: { course: { select: { allowFileDownload: true } } } } },
+    });
+    if (attachment) {
+      return { fileUrl: attachment.fileUrl, title: attachment.title, allowDownload: attachment.allowDownload, courseAllowsDownload: attachment.lecture?.course?.allowFileDownload };
+    }
+    const group = await findGroupFile(this.prisma, id);
+    if (!group) throw new NotFoundException('Attachment not found.');
+    return { fileUrl: group.fileUrl, title: group.title, allowDownload: null, courseAllowsDownload: group.allowFileDownload };
   }
 
   async getStudentAttachmentStream(studentId: string, attachmentId: string) {
@@ -275,9 +324,9 @@ export class AttachmentsService {
   }
 
   private async openStream(attachmentId: string) {
-    const attachment = await this.findById(attachmentId);
-    const obj = await this.storage.getObjectForStreaming(attachment.fileUrl);
-    return { ...obj, title: attachment.title };
+    const file = await this.fileForViewing(attachmentId);
+    const obj = await this.storage.getObjectForStreaming(file.fileUrl);
+    return { ...obj, title: file.title };
   }
 
   async findById(id: string) {
@@ -289,8 +338,8 @@ export class AttachmentsService {
   }
 
   async getInstructorAttachmentViewUrl(id: string, forceDownload = false) {
-    const attachment = await this.findById(id);
-    return this.storage.generatePresignedGetUrl(attachment.fileUrl, 300, forceDownload);
+    const file = await this.fileForViewing(id);
+    return this.storage.generatePresignedGetUrl(file.fileUrl, 300, forceDownload);
   }
 
   async delete(id: string, instructorId: string, role: Role) {

@@ -6,6 +6,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { AttemptStatus } from '@prisma/client';
 import { assertLecturePublished, courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { groupFileAccessChecker, loadGroupFiles } from '../common/group-files';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { StorageService } from '../storage/storage.service';
 import { CloudflareService } from '../cloudflare/cloudflare.service';
@@ -785,12 +786,21 @@ export class ProgressService {
       };
     };
 
+    // Files added to a whole chapter or the whole course: only the ones this student may open (none on
+    // the public preview, which has no student).
+    const groupFiles = studentId ? await loadGroupFiles(this.prisma, [courseId]) : [];
+    const canOpen = studentId && groupFiles.length ? await groupFileAccessChecker(this.prisma, studentId, [courseId]) : null;
+    const shownFiles = groupFiles
+      .filter((f) => canOpen?.(f).accessStatus === 'UNLOCKED')
+      .map((f) => ({ id: f.id, title: f.title, type: f.type, scope: f.scope, chapterId: f.chapter?.id ?? null, canDownload: f.allowFileDownload === true }));
+
     const formattedChapters = chapters.map((ch) => ({
       id: ch.id,
       title: ch.title,
       description: ch.description,
       orderIndex: ch.orderIndex,
       lectures: ch.lectures.map(formatLecture),
+      files: shownFiles.filter((f) => f.chapterId === ch.id),
     }));
 
     const formattedStandaloneLectures = standaloneLectures.map(formatLecture);
@@ -832,6 +842,7 @@ export class ProgressService {
       course,
       chapters: formattedChapters,
       standaloneLectures: formattedStandaloneLectures,
+      courseFiles: shownFiles.filter((f) => f.scope === 'COURSE'),
       exams: mappedExams,
       // How this student can use the course (drives the course header: unlock vs. progress).
       access: {
