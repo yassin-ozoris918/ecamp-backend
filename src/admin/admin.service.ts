@@ -10,6 +10,7 @@ import { Role, CodeStatus, AttemptStatus, LectureAccessSource } from '@prisma/cl
 import { GetUsersQueryDto } from './dto/get-users-query.dto';
 import * as bcrypt from 'bcrypt';
 import { normalizeEducationProfile } from '../common/utils/segmentation-validation.util';
+import { accessActive } from '../common/access-active';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -813,14 +814,19 @@ export class AdminService {
           }),
         ]);
 
+        // Students who get whole-course access back (from a course code above, or from activity below).
+        const getsCourse = (id: string) => !studentsWithAnyCode.has(id) || courseRows.some((r) => r.studentId === id);
         for (const item of [...viewUsages, ...sessionProg]) {
           lectureRows.push({
             studentId: item.studentId,
             lectureId: item.session.lectureId,
             isStarted: true,
             activatedAt: new Date(),
-            // Lecture-code rows were pushed first above and win on conflict; activity alone means course access.
-            source: LectureAccessSource.COURSE,
+            // Lecture-code rows were pushed first above and win on conflict; activity alone means course
+            // access. A student who had only other codes gets no course access back, so the lecture can only
+            // have come from an admin (as when access sources were first recorded); a COURSE row would
+            // close at once without course access.
+            source: getsCourse(item.studentId) ? LectureAccessSource.COURSE : LectureAccessSource.ADMIN,
           });
           if (!studentsWithAnyCode.has(item.studentId)) {
             courseRows.push({
@@ -913,9 +919,20 @@ export class AdminService {
     const base = access.expiresAt && access.expiresAt > now ? access.expiresAt : now;
     const newExpiry = new Date(base.getTime() + days * 86400000);
 
+    // A lecture the student had through a course that ran out or was removed: extending it gives them
+    // this lecture on its own, as an admin grant, so it opens even without the course.
+    let source: LectureAccessSource | undefined;
+    if (access.source === LectureAccessSource.COURSE) {
+      const lecture = await this.prisma.lecture.findUnique({ where: { id: lectureId }, select: { courseId: true } });
+      const courseAccess = lecture
+        ? await this.prisma.studentCourseAccess.findFirst({ where: { studentId, courseId: lecture.courseId } })
+        : null;
+      if (!accessActive(courseAccess, now)) source = LectureAccessSource.ADMIN;
+    }
+
     await this.prisma.studentLectureAccess.update({
       where: { studentId_lectureId: { studentId, lectureId } },
-      data: { expiresAt: newExpiry },
+      data: { expiresAt: newExpiry, ...(source ? { source } : {}) },
     });
 
     await this.logAccessChange(adminId, studentId, 'LECTURE_ACCESS_EXTENDED', { lectureId }, `+${days} days, until ${newExpiry.toISOString().slice(0, 10)}`);

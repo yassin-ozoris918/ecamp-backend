@@ -6,6 +6,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { AttemptStatus } from '@prisma/client';
 import { assertLecturePublished, courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { lectureAccessActive } from '../common/access-active';
 import { groupFileAccessChecker, loadGroupFiles } from '../common/group-files';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { StorageService } from '../storage/storage.service';
@@ -202,8 +203,10 @@ export class ProgressService {
       if (courseIsFree) {
         effectiveExpiresAt = null;
       }
-      
-      if (!effectiveExpiresAt || now <= effectiveExpiresAt) {
+
+      // A lecture started through the whole course stays open only while that course access lasts.
+      const stillOn = courseIsFree || lectureAccessActive(access, courseAccess, now);
+      if (stillOn && (!effectiveExpiresAt || now <= effectiveExpiresAt)) {
         isFullyLocked = false;
         isStarted = access.isStarted;
         applicableAccess = { ...access, expiresAt: effectiveExpiresAt };
@@ -591,6 +594,8 @@ export class ProgressService {
         const l = a.lecture;
         const free = l.course.isFree && courseLevelAccessApplies(l);
         const endsAt = free ? null : effectiveEnd(a);
+        // Started through the whole course: closed once that course access ran out or was removed.
+        const courseGone = !free && !lectureAccessActive(a, courseAccess.find((c) => c.courseId === l.course.id), now);
         const doneCount = l.sessions.filter((s) => doneSet.has(s.id)).length + l.quizzes.filter((q) => passedSet.has(q.id)).length;
         const total = l.sessions.length + l.quizzes.length;
         return {
@@ -603,7 +608,7 @@ export class ProgressService {
           total,
           nextItemTitle: l.sessions.find((s) => !doneSet.has(s.id))?.title ?? null,
           accessEndsAt: endsAt,
-          expired: !!endsAt && endsAt.getTime() <= now.getTime(),
+          expired: courseGone || (!!endsAt && endsAt.getTime() <= now.getTime()),
           lastActivityAt: lastActivity.get(l.id) ?? a.activatedAt?.getTime() ?? 0,
         };
       })
@@ -733,6 +738,11 @@ export class ProgressService {
             isExpired = true;
           }
           accessEndsAt = effectiveExpiresAt;
+        }
+        // Started through the whole course: closed once that course access ran out or was removed.
+        if (access && !isExpired && !lectureAccessActive(access, courseAccess)) {
+          isUnlocked = false;
+          isExpired = true;
         } else if (!access && viaCourse && courseAccess.expiresAt) {
           if (new Date() > courseAccess.expiresAt) {
             isUnlocked = false;

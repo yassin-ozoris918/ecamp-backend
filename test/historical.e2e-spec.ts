@@ -61,7 +61,8 @@ describe('Historical Immutability (e2e)', () => {
     quizId = quiz.id;
 
     // Give student access
-    await prisma.studentLectureAccess.create({ data: { studentId, lectureId, isStarted: true } });
+    // The student has this lecture through a lecture code (no whole-course access in this test).
+    await prisma.studentLectureAccess.create({ data: { studentId, lectureId, isStarted: true, source: 'CODE' } });
 
     // Populate question
     const q = await prisma.quizQuestion.create({ data: { quizId, type: 'MCQ', text: 'Original Text', points: 10, correctOptionIndex: 0, options: ['A', 'B', 'C'], version: 'A' } });

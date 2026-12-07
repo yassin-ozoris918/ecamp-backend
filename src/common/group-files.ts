@@ -1,5 +1,6 @@
 import type { PrismaService } from '../prisma/prisma.service';
 import { isOwnLectureAccess, PUBLISHED_LECTURE } from './lecture-lock.policy';
+import { accessActive } from './access-active';
 
 /**
  * Files added to a whole chapter (ChapterAttachment) or a whole course (CourseAttachment), as opposed
@@ -11,7 +12,7 @@ import { isOwnLectureAccess, PUBLISHED_LECTURE } from './lecture-lock.policy';
  * - the student has the course's handouts (course-files code or admin grant), or
  * - the student can open at least one published lecture in that chapter (for a course file: anywhere
  *   in the course), with a lecture code, an admin grant or a demo account.
- * Access an admin removed (end date 1 Jan 1970) does not count.
+ * Access that ran out, or that an admin removed (end date 1 Jan 1970), does not count.
  */
 export type GroupFileScope = 'CHAPTER' | 'COURSE';
 
@@ -33,9 +34,6 @@ export interface GroupFileAccess {
   accessStatus: 'UNLOCKED' | 'LOCKED';
   accessSource: 'FREE' | 'COURSE' | 'COURSE_FILES_CODE' | 'ADMIN_GRANT' | 'LECTURE' | null;
 }
-
-const REMOVED_BEFORE = new Date(Date.UTC(1971, 0, 1));
-const notRemoved = (expiresAt: Date | null | undefined) => !expiresAt || expiresAt >= REMOVED_BEFORE;
 
 /** All chapter and course files of these courses, in course order. */
 export async function loadGroupFiles(prisma: PrismaService, courseIds: string[], search?: string): Promise<GroupFile[]> {
@@ -136,17 +134,18 @@ export async function groupFileAccessChecker(prisma: PrismaService, studentId: s
     prisma.studentFileAccess.findMany({ where: { studentId, courseId: { in: courseIds }, attachmentId: null }, select: { courseId: true, source: true } }),
     prisma.studentLectureAccess.findMany({
       where: { studentId, lecture: { courseId: { in: courseIds }, deletedAt: null, ...PUBLISHED_LECTURE } },
-      select: { source: true, expiresAt: true, lecture: { select: { courseId: true, chapterId: true, requiresOwnCode: true } } },
+      select: { source: true, expiresAt: true, timerPausedAt: true, lecture: { select: { courseId: true, chapterId: true, requiresOwnCode: true } } },
     }),
   ]);
   const free = new Set(courses.filter((c) => c.isFree).map((c) => c.id));
-  const whole = new Set(courseAccess.filter((a) => notRemoved(a.expiresAt)).map((a) => a.courseId));
+  const now = new Date();
+  const whole = new Set(courseAccess.filter((a) => accessActive(a, now)).map((a) => a.courseId));
   const handoutsBy = new Map(handouts.filter((h) => h.courseId).map((h) => [h.courseId as string, h.source]));
   const lectureCourses = new Set<string>();
   const lectureChapters = new Set<string>();
   for (const r of lectureRows) {
     // Only access to the lecture itself: rows created through the course follow the course rule above.
-    if (!notRemoved(r.expiresAt) || !isOwnLectureAccess(r)) continue;
+    if (!accessActive(r, now) || !isOwnLectureAccess(r)) continue;
     lectureCourses.add(r.lecture.courseId);
     if (r.lecture.chapterId) lectureChapters.add(r.lecture.chapterId);
   }

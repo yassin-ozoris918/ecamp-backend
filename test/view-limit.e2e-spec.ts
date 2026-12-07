@@ -138,6 +138,7 @@ describe('View Limit System (e2e)', () => {
         isStarted: true,
         activatedAt: new Date(),
         expiresAt: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000), // 3 days from now
+        source: 'CODE', // through a lecture code: no whole-course access in this test
       },
     });
   });
@@ -442,6 +443,7 @@ describe('View Limit System (e2e)', () => {
         isStarted: true,
         activatedAt: new Date(Date.now() - 10000),
         expiresAt: new Date(Date.now() - 1000), // expired
+        source: 'CODE',
       },
     });
 

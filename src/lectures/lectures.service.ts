@@ -11,6 +11,7 @@ import { CreateLectureDto } from './dto/create-lecture.dto';
 import { UpdateLectureDto } from './dto/update-lecture.dto';
 import { LectureAccessSource, Role } from '@prisma/client';
 import { assertLecturePublished, courseLevelAccessApplies, effectiveLectureAccess, isLectureLocked, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { accessActive } from '../common/access-active';
 import {
   cancelPendingNotificationsForLecture,
   deleteNotificationsForLecture,
@@ -387,6 +388,11 @@ export class LecturesService {
       }
 
       if (!isFree) {
+        // Access made through the course works only while the course access does.
+        if (existingAccess.source === LectureAccessSource.COURSE) {
+          const courseAccess = await this.prisma.studentCourseAccess.findFirst({ where: { studentId, courseId: lecture.courseId } });
+          if (!accessActive(courseAccess, now)) throw new ForbiddenException('Your course access has expired.');
+        }
         return this.prisma.studentLectureAccess.update({
           where: { id: existingAccess.id },
           data: {
@@ -497,6 +503,17 @@ export class LecturesService {
         // Existing time-limit check (unchanged)
         if (access.expiresAt && new Date() > access.expiresAt) {
           throw new ForbiddenException('Your access to this lecture has expired.');
+        }
+
+        // A lecture started through the whole course plays only while that course access lasts:
+        // once it runs out or an admin removes it, the video stops too.
+        if (access.source === LectureAccessSource.COURSE) {
+          const courseAccess = await this.prisma.studentCourseAccess.findFirst({
+            where: { studentId, courseId: session.lecture.courseId },
+          });
+          if (!accessActive(courseAccess)) {
+            throw new ForbiddenException('Your course access has expired.');
+          }
         }
       }
 

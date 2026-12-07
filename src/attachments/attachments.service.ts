@@ -4,7 +4,8 @@ import { StorageService } from '../storage/storage.service';
 import { CoursesService } from '../courses/courses.service';
 import { CreateAttachmentDto } from './dto/create-attachment.dto';
 import { Role } from '@prisma/client';
-import { courseLevelAccessApplies, effectiveLectureAccess, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { courseLevelAccessApplies, effectiveLectureAccess, isLecturePublished, isOwnLectureAccess, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { accessActive } from '../common/access-active';
 import { filterUnreferencedUrls } from '../common/storage-refs';
 import { findGroupFile, groupFileAccessChecker, loadGroupFiles, type GroupFile } from '../common/group-files';
 import {
@@ -100,13 +101,17 @@ export class AttachmentsService {
       return false;
     }
 
+    // Files follow the videos: access that ran out or that an admin removed no longer opens them.
+    const now = new Date();
     const lectureAccess = effectiveLectureAccess(
       attachment.lecture,
       await this.prisma.studentLectureAccess.findFirst({
         where: { studentId, lectureId: attachment.lectureId },
       }),
     );
-    if (lectureAccess) return true;
+    // Only the student's own access to this lecture counts here; rows made through the course or a
+    // free course follow the course rules below.
+    if (isOwnLectureAccess(lectureAccess) && accessActive(lectureAccess, now)) return true;
 
     // A locked lecture's files are sold with the lecture: full-course and course-files (materials)
     // codes do not open them. A single-file code bought for THIS exact file still does.
@@ -115,10 +120,12 @@ export class AttachmentsService {
       return !!ownFile;
     }
 
-    const courseAccess = await this.prisma.studentCourseAccess.findFirst({
+    if (attachment.lecture.course.isFree) return true;
+
+    const courseAccess = await this.prisma.studentCourseAccess.findMany({
       where: { studentId, courseId: attachment.lecture.courseId },
     });
-    if (courseAccess) return true;
+    if (courseAccess.some((a) => accessActive(a, now))) return true;
 
     const fileAccess = await this.prisma.studentFileAccess.findFirst({
       where: {
@@ -174,7 +181,7 @@ export class AttachmentsService {
             orderIndex: true,
             requiresOwnCode: true,
             chapter: { select: { id: true, title: true, orderIndex: true } },
-            course: { select: { id: true, title: true, type: true, allowFileDownload: true } },
+            course: { select: { id: true, title: true, type: true, allowFileDownload: true, isFree: true } },
           },
         },
       },
@@ -195,6 +202,7 @@ export class AttachmentsService {
       where: { studentId },
     });
 
+    const now = new Date();
     const result = attachments.map(attachment => {
       let accessStatus = 'LOCKED';
       let accessSource: string | null = null;
@@ -208,12 +216,17 @@ export class AttachmentsService {
         lectureAccesses.find(la => la.lectureId === attachment.lecture.id),
       );
       const courseLevel = courseLevelAccessApplies(attachment.lecture);
-      const hasCourseAccess = courseLevel && courseAccesses.some(ca => ca.courseId === courseId);
-      if (hasCourseAccess) {
+      // Files follow the videos: access that ran out or that an admin removed no longer opens them.
+      const hasCourseAccess = courseLevel && courseAccesses.some(ca => ca.courseId === courseId && accessActive(ca, now));
+      if (courseLevel && attachment.lecture.course.isFree) {
+        accessStatus = 'UNLOCKED';
+        accessSource = 'FREE';
+      } else if (hasCourseAccess) {
         accessStatus = 'UNLOCKED';
         accessSource = 'COURSE';
       } else {
-        const hasLectureAccess = !!lectureRow;
+        // Only the student's own access to the lecture; rows made through the course follow the course.
+        const hasLectureAccess = isOwnLectureAccess(lectureRow) && accessActive(lectureRow, now);
         if (hasLectureAccess) {
           accessStatus = 'UNLOCKED';
           accessSource = 'LECTURE';

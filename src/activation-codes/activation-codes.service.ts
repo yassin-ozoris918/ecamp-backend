@@ -11,6 +11,7 @@ import { RedeemCodeDto } from './dto/redeem-code.dto';
 import * as crypto from 'crypto';
 import { CodeStatus, ActivationCodeType, EducationLevel, LectureAccessSource } from '@prisma/client';
 import { effectiveLectureAccess, isLecturePublished, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { lectureAccessActive } from '../common/access-active';
 import { codeError } from './code-errors';
 import type { RedeemFilesDto } from './dto/redeem-files.dto';
 
@@ -215,7 +216,12 @@ export class ActivationCodesService {
           where: { studentId, lectureId: dto.targetId, },
         });
 
-        if (existingAccess && effectiveLectureAccess(lecture, existingAccess)) {
+        // Access the student had only through a course that ran out or was removed doesn't count:
+        // the code gives them the lecture on its own.
+        const courseMadeGone =
+          existingAccess?.source === LectureAccessSource.COURSE &&
+          !lectureAccessActive(existingAccess, await tx.studentCourseAccess.findFirst({ where: { studentId, courseId: lecture.courseId } }), now);
+        if (existingAccess && effectiveLectureAccess(lecture, existingAccess) && !courseMadeGone) {
           codeError('forbidden', 'ALREADY_HAVE_ACCESS', 'You already have access to this lecture. Keep this code safe!', { what: 'LECTURE', title: lecture.title });
         }
 

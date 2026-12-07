@@ -59,7 +59,8 @@ describe('Quizzes (e2e)', () => {
     quizId = quiz.id;
 
     // Give student access
-    await prisma.studentLectureAccess.create({ data: { studentId, lectureId, isStarted: true } });
+    // The student has this lecture through a lecture code (no whole-course access in this test).
+    await prisma.studentLectureAccess.create({ data: { studentId, lectureId, isStarted: true, source: 'CODE' } });
 
     // Populate questions (including a mix of A and B versions)
     // MCQ Version A
