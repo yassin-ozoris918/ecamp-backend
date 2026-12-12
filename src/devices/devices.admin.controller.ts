@@ -1,11 +1,11 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { Role } from '@prisma/client';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import type { RequestWithUser } from '../auth/interfaces/request-with-user.interface';
 import { DevicesAdminService } from './devices-admin.service';
-import { DeviceRequestsQueryDto, ReviewDeviceRequestDto } from './dto/devices.dto';
+import { DeviceReportDto, DeviceRequestsQueryDto, ReviewDeviceRequestDto } from './dto/devices.dto';
 
 /** Admin: trusted devices, change requests, sign-in attempts and sharing risk. */
 @UseGuards(AuthGuard('jwt'), RolesGuard)
@@ -47,6 +47,16 @@ export class DevicesAdminController {
   @Get('watermark/:code')
   watermark(@Param('code') code: string) {
     return this.devices.watermarkLookup(code);
+  }
+
+  /**
+   * Everything about the chosen students' devices, for the PDF report. POST so the ids stay out of
+   * URLs and logs; at most DEVICE_REPORT_MAX_STUDENTS students per call.
+   */
+  @Post('report')
+  @HttpCode(200)
+  report(@Body() dto: DeviceReportDto, @Req() req: RequestWithUser) {
+    return this.devices.report(dto.studentIds ?? [], dto.requestIds ?? [], req.user.sub);
   }
 
   @Get('students/:id')

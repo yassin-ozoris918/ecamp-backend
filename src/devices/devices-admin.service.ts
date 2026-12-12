@@ -4,7 +4,8 @@ import { JwtService } from '@nestjs/jwt';
 import { Prisma, type DeviceAttemptOutcome } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { DeviceTrustService } from './device-trust.service';
-import { hardwareHash, type DeviceSignals } from './device-signals';
+import { compareSignals, hardwareHash, type DeviceSignals } from './device-signals';
+import { DEVICE_REPORT_MAX_STUDENTS } from './dto/devices.dto';
 import { cleanPublicJwk } from './device-proof';
 
 export interface RiskEntry {
@@ -15,6 +16,10 @@ export interface RiskEntry {
 }
 
 const DAY = 86400000;
+/** Per student, in the PDF report. */
+const REPORT_ATTEMPTS = 100;
+const REPORT_HISTORY = 50;
+const REPORT_TAMPERS = 50;
 
 /** Device change requests, the admin Devices page, and the account-sharing risk score. */
 @Injectable()
@@ -276,6 +281,173 @@ export class DevicesAdminService {
     }));
   }
 
+  /**
+   * Full device record of several students at once, for the admin's PDF report: the student, every
+   * device with its browsers, sign-in attempts, device history, risk score with reasons, watermark
+   * tampering and change requests (requested vs. the device in use then, similarity, reviewer).
+   * Change requests passed by id bring their student along.
+   */
+  async report(studentIds: string[], requestIds: string[], adminId: string) {
+    const fromRequests = requestIds.length
+      ? await this.prisma.deviceChangeRequest.findMany({ where: { id: { in: requestIds } }, select: { studentId: true } })
+      : [];
+    const ids = [...new Set([...studentIds, ...fromRequests.map((r) => r.studentId)])];
+    if (!ids.length) throw new BadRequestException('Choose at least one student or request');
+    if (ids.length > DEVICE_REPORT_MAX_STUDENTS) throw new BadRequestException(`At most ${DEVICE_REPORT_MAX_STUDENTS} students per report`);
+
+    const academic = { select: { nameEn: true, nameAr: true } };
+    const [admin, students, devices, attempts, attemptCounts, history, tampers, requests, risk] = await Promise.all([
+      this.prisma.user.findUnique({ where: { id: adminId }, select: { id: true, fullName: true, email: true } }),
+      this.prisma.user.findMany({
+        where: { id: { in: ids } },
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+          phoneNumber: true,
+          parentPhoneNumber: true,
+          role: true,
+          isActive: true,
+          deletedAt: true,
+          createdAt: true,
+          lastLoginAt: true,
+          deviceId: true,
+          educationLevel: true,
+          highSchoolSystem: true,
+          studyMode: true,
+          studyLanguage: true,
+          highSchoolGrade: true,
+          traditionalBranch: true,
+          baccalaureatePath: true,
+          otherUniversityName: true,
+          otherFacultyName: true,
+          otherDepartmentName: true,
+          otherProgramName: true,
+          academicUniversity: academic,
+          academicFaculty: academic,
+          academicDepartment: academic,
+          academicProgram: academic,
+        },
+      }),
+      this.prisma.studentDevice.findMany({
+        where: { studentId: { in: ids } },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          studentId: true,
+          status: true,
+          label: true,
+          kind: true,
+          category: true,
+          signals: true,
+          createdAt: true,
+          lastSeenAt: true,
+          endedAt: true,
+          endReason: true,
+          browsers: {
+            orderBy: { createdAt: 'asc' },
+            select: { id: true, name: true, userAgent: true, lastIp: true, createdAt: true, lastSeenAt: true, revokedAt: true },
+          },
+        },
+      }),
+      // Newest attempts first; the report shows up to REPORT_ATTEMPTS per student.
+      this.prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY "studentId" ORDER BY "createdAt" DESC) AS n
+          FROM "DeviceLoginAttempt" WHERE "studentId" IN (${Prisma.join(ids)})
+        ) t WHERE n <= ${REPORT_ATTEMPTS}`).then((rows) =>
+        rows.length
+          ? this.prisma.deviceLoginAttempt.findMany({
+              where: { id: { in: rows.map((r) => r.id) } },
+              orderBy: { createdAt: 'desc' },
+              select: {
+                id: true,
+                studentId: true,
+                outcome: true,
+                reason: true,
+                matchScore: true,
+                label: true,
+                kind: true,
+                browserName: true,
+                ipAddress: true,
+                userAgent: true,
+                createdAt: true,
+              },
+            })
+          : [],
+      ),
+      this.prisma.deviceLoginAttempt.groupBy({ by: ['studentId', 'outcome'], where: { studentId: { in: ids } }, _count: { _all: true } }),
+      this.prisma.deviceHistory.findMany({
+        where: { studentId: { in: ids } },
+        orderBy: { createdAt: 'desc' },
+        take: REPORT_HISTORY * ids.length,
+        select: { id: true, studentId: true, action: true, deviceFingerprint: true, ipAddress: true, browser: true, createdAt: true },
+      }),
+      this.prisma.playbackSession.findMany({
+        where: { studentId: { in: ids }, tamperCount: { gt: 0 } },
+        orderBy: { lastTamperAt: 'desc' },
+        take: REPORT_TAMPERS * ids.length,
+        select: { studentId: true, tamperCount: true, lastTamperAt: true, lastTamperKind: true, createdAt: true, videoSession: { select: { title: true } } },
+      }),
+      this.prisma.deviceChangeRequest.findMany({ where: { studentId: { in: ids } }, orderBy: { createdAt: 'desc' } }),
+      this.risk(ids),
+    ]);
+
+    const reviewerIds = [...new Set(requests.map((r) => r.reviewedById).filter((x): x is string => Boolean(x)))];
+    const reviewers = reviewerIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: reviewerIds } }, select: { id: true, fullName: true, email: true } })
+      : [];
+    const reviewerById = new Map(reviewers.map((r) => [r.id, r]));
+    const byStudent = <T extends { studentId: string }>(rows: T[], id: string, max?: number) => {
+      const out = rows.filter((r) => r.studentId === id);
+      return max ? out.slice(0, max) : out;
+    };
+    // Order follows the request: the admin's selection order, then students brought in by requests.
+    const studentById = new Map(students.map((s) => [s.id, s]));
+
+    return {
+      generatedAt: new Date(),
+      generatedBy: admin,
+      limits: { attempts: REPORT_ATTEMPTS, history: REPORT_HISTORY, tampers: REPORT_TAMPERS },
+      students: ids
+        .map((id) => studentById.get(id))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s))
+        .map((s) => {
+          const myDevices = byStudent(devices, s.id);
+          const myRequests = byStudent(requests, s.id).map(({ signals, publicKey: _pk, keyThumbprint, ...r }) => {
+            // The device in use when the request was made (not the one its approval created).
+            const at = r.createdAt.getTime();
+            const current =
+              myDevices.find((d) => d.createdAt.getTime() <= at && (!d.endedAt || d.endedAt.getTime() >= at)) ?? null;
+            const req = signals as unknown as DeviceSignals | null;
+            const cur = current?.signals as unknown as DeviceSignals | null;
+            const cmp = req?.os && cur?.os ? compareSignals(req, cur) : null;
+            return {
+              ...r,
+              hasKey: Boolean(keyThumbprint),
+              requestedSignals: pickSignals(req),
+              currentDevice: current ? { id: current.id, label: current.label, kind: current.kind, status: current.status, signals: pickSignals(cur), createdAt: current.createdAt, lastSeenAt: current.lastSeenAt } : null,
+              similarity: cmp ? { score: cmp.score, hardMismatch: cmp.hardMismatch } : null,
+              reviewedBy: r.reviewedById ? (reviewerById.get(r.reviewedById) ?? { id: r.reviewedById, fullName: null, email: null }) : null,
+            };
+          });
+          const counts: Record<string, number> = {};
+          for (const g of attemptCounts) if (g.studentId === s.id) counts[g.outcome] = g._count._all;
+          return {
+            ...s,
+            devices: myDevices.map(({ signals, studentId: _sid, ...d }) => ({ ...d, signals: pickSignals(signals as unknown as DeviceSignals) })),
+            attempts: byStudent(attempts, s.id).map(({ studentId: _sid, ...a }) => a),
+            attemptCounts: counts,
+            attemptsTotal: Object.values(counts).reduce((n, c) => n + c, 0),
+            history: byStudent(history, s.id, REPORT_HISTORY).map(({ studentId: _sid, ...h }) => h),
+            risk: risk.find((r) => r.studentId === s.id) ?? { studentId: s.id, score: 0, level: 'low' as const, reasons: [] },
+            tampers: byStudent(tampers, s.id, REPORT_TAMPERS).map((t) => ({ video: t.videoSession?.title ?? null, count: t.tamperCount, kind: t.lastTamperKind, at: t.lastTamperAt, startedAt: t.createdAt })),
+            requests: myRequests,
+          };
+        }),
+    };
+  }
+
   async revokeBrowser(browserId: string) {
     const res = await this.prisma.deviceBrowser.updateMany({ where: { id: browserId, revokedAt: null }, data: { revokedAt: new Date(), refreshTokenHash: null } });
     if (!res.count) throw new NotFoundException('Browser not found or already removed');
@@ -361,6 +533,25 @@ function categoryOf(kind?: string | null) {
   if (kind === 'ipad' || kind === 'android_tablet') return 'tablet';
   if (kind === 'windows' || kind === 'mac' || kind === 'linux') return 'desktop';
   return 'unknown';
+}
+
+/** Hardware details shown in the report; nothing else from the stored JSON. */
+function pickSignals(s: DeviceSignals | null | undefined) {
+  if (!s || typeof s !== 'object') return null;
+  return {
+    os: s.os ?? null,
+    platform: s.platform ?? null,
+    model: s.model ?? null,
+    mobile: s.mobile ?? null,
+    gpu: s.gpu ?? null,
+    gpuVendor: s.gpuVendor ?? null,
+    screen: s.screen ?? null,
+    colorDepth: s.colorDepth ?? null,
+    cores: s.cores ?? null,
+    memory: s.memory ?? null,
+    touch: s.touch ?? null,
+    tz: s.tz ?? null,
+  };
 }
 
 function safeJson(s: string): unknown {

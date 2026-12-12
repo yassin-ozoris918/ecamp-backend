@@ -7,7 +7,7 @@ import { Test } from '@nestjs/testing';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import request from 'supertest';
 import { JwtService } from '@nestjs/jwt';
-import { generateKeyPairSync, randomBytes, sign, type KeyObject } from 'crypto';
+import { generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { Role } from '@prisma/client';
 import { AppModule } from '../src/app.module';
@@ -375,6 +375,72 @@ describe('Trusted devices (e2e)', () => {
     await http().post(`/admin/devices/browsers/${edge.id}/revoke`).set('Authorization', `Bearer ${adminToken}`).expect(201);
     const after = await http().get(`/admin/devices/students/${aliceId}`).set('Authorization', `Bearer ${adminToken}`).expect(200);
     expect(after.body.activeDevice.browsers.find((b: any) => b.id === edge.id).revokedAt).toBeTruthy();
+  });
+
+  it('PDF report: full device record for many students in one call, admins only, size-limited', async () => {
+    const alice = await prisma.user.findUniqueOrThrow({ where: { email: `alice-${tag}@t.test` } });
+    const carol = await prisma.user.findUniqueOrThrow({ where: { email: `carol-${tag}@t.test` } });
+    const carolReq = await prisma.deviceChangeRequest.findFirstOrThrow({ where: { studentId: carol.id } });
+    const frank = await prisma.user.findUniqueOrThrow({ where: { email: `frank-${tag}@t.test` } });
+    await prisma.playbackSession.updateMany({ where: { studentId: frank.id }, data: { tamperCount: 2, lastTamperAt: new Date(), lastTamperKind: 'watermark_hidden' } });
+
+    // Not for students, nor without signing in
+    await http().post('/admin/devices/report').send({ studentIds: [alice.id] }).expect(401);
+    await http().post('/admin/devices/report').set('Authorization', `Bearer ${tokenFor(alice)}`).send({ studentIds: [alice.id] }).expect(403);
+    // Bad ids, empty, and too many are refused
+    const auth = { Authorization: `Bearer ${adminToken}` };
+    await http().post('/admin/devices/report').set(auth).send({ studentIds: ['nope'] }).expect(400);
+    await http().post('/admin/devices/report').set(auth).send({}).expect(400);
+    const many = Array.from({ length: 51 }, () => randomUUID());
+    await http().post('/admin/devices/report').set(auth).send({ studentIds: many }).expect(400);
+
+    // A change request brings its student along; the student picked directly comes first
+    const res = await http().post('/admin/devices/report').set(auth).send({ studentIds: [alice.id, frank.id], requestIds: [carolReq.id] }).expect(200);
+    expect(res.body.generatedBy).toMatchObject({ fullName: 'admin', email: `admin-${tag}@t.test` });
+    expect(res.body.generatedAt).toBeTruthy();
+    expect(res.body.students.map((s: any) => s.id)).toEqual([alice.id, frank.id, carol.id]);
+
+    const a = res.body.students[0];
+    expect(a).toMatchObject({ fullName: 'alice', email: alice.email, isActive: true, educationLevel: 'UNIVERSITY' });
+    expect(a).toHaveProperty('createdAt');
+    expect(a).toHaveProperty('lastLoginAt');
+    expect(a).not.toHaveProperty('password');
+    expect(a).not.toHaveProperty('refreshToken');
+    // Device with hardware details and its browsers (including the one signed out)
+    const dev = a.devices.find((d: any) => d.status === 'ACTIVE');
+    expect(dev.signals).toMatchObject({ os: 'Windows', gpu: 'Intel Iris Xe Graphics', screen: '1920x1080', cores: 8 });
+    expect(dev.browsers.length).toBeGreaterThanOrEqual(3);
+    expect(dev.browsers[0]).toEqual(expect.objectContaining({ name: expect.any(String), userAgent: expect.any(String), createdAt: expect.any(String) }));
+    expect(dev.browsers[0]).not.toHaveProperty('publicKey');
+    expect(dev.browsers[0]).not.toHaveProperty('refreshTokenHash');
+    // Sign-in attempts with outcome, reason, IP, user agent, time
+    expect(a.attemptsTotal).toBeGreaterThanOrEqual(5);
+    expect(a.attemptCounts.BLOCKED).toBeGreaterThanOrEqual(2);
+    const blocked = a.attempts.find((x: any) => x.outcome === 'BLOCKED');
+    expect(blocked).toEqual(expect.objectContaining({ reason: expect.any(String), ipAddress: expect.any(String), userAgent: expect.any(String), createdAt: expect.any(String) }));
+    // Risk with reasons and counts
+    expect(a.risk.score).toBeGreaterThan(0);
+    expect(a.risk.reasons).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'blocked_attempts', count: expect.any(Number) })]));
+
+    // Watermark tampering: video, count, kind, time
+    const f = res.body.students[1];
+    expect(f.tampers[0]).toMatchObject({ video: 'S', count: 2, kind: 'watermark_hidden' });
+    expect(f.tampers[0].at).toBeTruthy();
+    expect(f.risk.reasons.map((r: any) => r.code)).toContain('watermark_tampered');
+
+    // Change request: requested vs. the device in use then, similarity, who decided and when; device history
+    const c = res.body.students[2];
+    const r = c.requests.find((x: any) => x.id === carolReq.id);
+    expect(r).toMatchObject({ status: 'APPROVED', label: 'Android phone · SM-A525F', note: 'New phone', hasKey: true });
+    expect(r.requestedSignals).toMatchObject({ os: 'Android', model: 'SM-A525F' });
+    expect(r.currentDevice).toMatchObject({ label: 'Windows computer · Intel Iris Xe Graphics', status: 'REPLACED' });
+    expect(r.similarity).toEqual({ score: 0, hardMismatch: 'os' });
+    expect(r.reviewedBy).toMatchObject({ fullName: 'admin' });
+    expect(r.reviewedAt).toBeTruthy();
+    expect(r).not.toHaveProperty('signals');
+    expect(r).not.toHaveProperty('publicKey');
+    expect(c.history.map((h: any) => h.action)).toContain('REPLACED');
+    expect(c.devices.map((d: any) => d.status).sort()).toEqual(['ACTIVE', 'REPLACED']);
   });
 
   function tokenFor(u: { id: string; email: string }) {
