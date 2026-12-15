@@ -95,9 +95,9 @@ export class AttachmentsService {
     // Files of an unpublished lecture are hidden with it.
     if (!isLecturePublished(attachment.lecture)) return false;
 
-    // Must be eligible for the course (this checks targeting)
-    const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
-    if (!eligibleCourses.some(c => c.id === attachment.lecture.courseId)) {
+    // The course must be aimed at the student, or one they already have access to.
+    const fileCourseIds = await this.coursesService.getFileCourseIdsForStudent(studentId);
+    if (!fileCourseIds.includes(attachment.lecture.courseId)) {
       return false;
     }
 
@@ -141,10 +141,9 @@ export class AttachmentsService {
     return false;
   }
 
-  /** A chapter or course file: the student must be eligible for the course and pass the group-file rule. */
+  /** A chapter or course file: the course must be aimed at the student or already theirs, and the group-file rule must pass. */
   private async hasGroupFileAccess(studentId: string, file: GroupFile): Promise<boolean> {
-    const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
-    if (!eligibleCourses.some((c) => c.id === file.courseId)) return false;
+    if (!(await this.coursesService.getFileCourseIdsForStudent(studentId)).includes(file.courseId)) return false;
     const check = await groupFileAccessChecker(this.prisma, studentId, [file.courseId]);
     return check(file).accessStatus === 'UNLOCKED';
   }
@@ -154,8 +153,8 @@ export class AttachmentsService {
    * course are listed too (scope CHAPTER / COURSE, lecture null); older app versions don't ask for them.
    */
   async getFilesForStudent(studentId: string, search?: string, courseId?: string, accessFilter?: string, includeGroups = false) {
-    const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
-    const eligibleCourseIds = eligibleCourses.map(c => c.id);
+    // Courses aimed at the student, plus any course they already have access to (see getFileCourseIdsForStudent).
+    const eligibleCourseIds = await this.coursesService.getFileCourseIdsForStudent(studentId);
 
     if (courseId && !eligibleCourseIds.includes(courseId)) {
       return [];

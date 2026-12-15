@@ -16,7 +16,8 @@ import { filterUnreferencedUrls } from '../common/storage-refs';
 import { CloudflareService } from '../cloudflare/cloudflare.service';
 import { deleteStreamVideoIfUnused } from '../cloudflare/video-upload';
 import { isAmaanRef } from '../amaan/amaan-ref';
-import { PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { isOwnLectureAccess, PUBLISHED_LECTURE } from '../common/lecture-lock.policy';
+import { accessActive } from '../common/access-active';
 @Injectable()
 export class CoursesService {
   constructor(
@@ -726,6 +727,39 @@ export class CoursesService {
     }
 
     return deleted;
+  }
+
+  /**
+   * Courses whose files a student may see, open and unlock with a file code: the courses aimed at
+   * their profile, plus any course they already hold active access to (full course, their own
+   * lecture access, or a file code). A student given access to a course outside their profile
+   * (another university's course, or one since unpublished) watches its videos on the course
+   * page, so its files must not vanish from the Files section.
+   */
+  async getFileCourseIdsForStudent(userId: string): Promise<string[]> {
+    const now = new Date();
+    const notDeleted = { deletedAt: null };
+    const [targeted, courseRows, lectureRows, fileRows] = await Promise.all([
+      this.getCoursesForStudent(userId, true),
+      this.prisma.studentCourseAccess.findMany({ where: { studentId: userId, course: notDeleted }, select: { courseId: true, expiresAt: true } }),
+      this.prisma.studentLectureAccess.findMany({
+        where: { studentId: userId, lecture: { course: notDeleted } },
+        select: { source: true, expiresAt: true, timerPausedAt: true, lecture: { select: { courseId: true } } },
+      }),
+      this.prisma.studentFileAccess.findMany({
+        where: { studentId: userId, deletedAt: null },
+        select: { courseId: true, course: { select: { deletedAt: true } }, attachment: { select: { deletedAt: true, lecture: { select: { courseId: true, course: { select: { deletedAt: true } } } } } } },
+      }),
+    ]);
+    const ids = new Set(targeted.map((c) => c.id));
+    for (const r of courseRows) if (accessActive(r, now)) ids.add(r.courseId);
+    for (const r of lectureRows) if (isOwnLectureAccess(r) && accessActive(r, now) && r.lecture?.courseId) ids.add(r.lecture.courseId);
+    for (const r of fileRows) {
+      if (r.courseId && !r.course?.deletedAt) ids.add(r.courseId);
+      const lecture = r.attachment?.lecture;
+      if (lecture && !r.attachment?.deletedAt && !lecture.course?.deletedAt) ids.add(lecture.courseId);
+    }
+    return [...ids];
   }
 
   async getCoursesForStudent(userId: string, includeMaterialsOnly = false) {

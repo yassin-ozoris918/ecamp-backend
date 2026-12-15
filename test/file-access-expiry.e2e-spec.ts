@@ -153,6 +153,42 @@ describe('Lecture files lock when access ends (e2e)', () => {
     expect(await check(file)).toBe('LOCKED');
   });
 
+  it("a course outside the student's profile, or unpublished, still lists and opens its files while the student has access to it", async () => {
+    const listed = async () => ((await get('/attachments/student/files?include=groups').expect(200)).body as any[]).some((f) => f.id === file);
+    // Aimed at another grade (e.g. a course from another university the student was given)
+    await prisma.course.update({ where: { id: courseId }, data: { targetHighSchoolGrade: HighSchoolGrade.GRADE_3 } });
+    try {
+      // No access: not in Files at all, and the file doesn't open
+      expect(await listed()).toBe(false);
+      expect((await get(`/attachments/${file}/view`)).status).toBe(403);
+
+      // Full-course access: listed, open and openable, as on the course page
+      await prisma.studentCourseAccess.create({ data: { studentId, courseId, expiresAt: fromNow(24 * HOUR) } });
+      expect(await listed()).toBe(true);
+      expect(await check(file)).toBe('UNLOCKED');
+      expect(await check(chapterFile)).toBe('UNLOCKED');
+
+      // Unpublished too
+      await prisma.course.update({ where: { id: courseId }, data: { status: 'DRAFT' } });
+      expect(await check(file)).toBe('UNLOCKED');
+      await prisma.course.update({ where: { id: courseId }, data: { status: 'PUBLISHED' } });
+
+      // Access ran out: gone again
+      await prisma.studentCourseAccess.updateMany({ where: { studentId }, data: { expiresAt: ago(HOUR) } });
+      expect(await listed()).toBe(false);
+
+      // A lecture code or a file code alone is enough to keep the course in Files
+      await prisma.studentLectureAccess.create({ data: { studentId, lectureId: soldAlone, source: LectureAccessSource.CODE, isStarted: true, expiresAt: fromNow(HOUR) } });
+      expect(await check(soldAloneFile)).toBe('UNLOCKED');
+      expect(await check(file)).toBe('LOCKED');
+      await prisma.studentLectureAccess.deleteMany({ where: { studentId } });
+      await prisma.studentFileAccess.create({ data: { studentId, attachmentId: file, source: 'FILE_CODE' } });
+      expect(await check(file)).toBe('UNLOCKED');
+    } finally {
+      await prisma.course.update({ where: { id: courseId }, data: { targetHighSchoolGrade: HighSchoolGrade.GRADE_2, status: 'PUBLISHED' } });
+    }
+  });
+
   it("a free course's files are open, except those of a lecture sold separately", async () => {
     await prisma.course.update({ where: { id: courseId }, data: { isFree: true } });
     expect(await check(file)).toBe('UNLOCKED');

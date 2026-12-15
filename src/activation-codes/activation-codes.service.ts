@@ -304,8 +304,7 @@ export class ActivationCodesService {
           },
         });
       } else if (dto.targetType === 'FILE' || dto.targetType === 'COURSE_FILES') {
-        const eligibleCourses = await this.coursesService.getCoursesForStudent(studentId, true);
-        const eligibleCourseIds = eligibleCourses.map(c => c.id);
+        const eligibleCourseIds = await this.coursesService.getFileCourseIdsForStudent(studentId);
 
         let attachment: any = null;
         let targetCourseId: string | null = null;
@@ -326,6 +325,7 @@ export class ActivationCodesService {
         if (!targetCourseId || !eligibleCourseIds.includes(targetCourseId)) {
           codeError('forbidden', 'NOT_ELIGIBLE', 'You are not eligible to access files for this course based on your academic profile.');
         }
+        const courseTitle = (await tx.course.findUnique({ where: { id: targetCourseId }, select: { title: true } }))?.title;
 
         // The whole course is already open: a course-files code would add nothing.
         if (dto.targetType === 'COURSE_FILES') {
@@ -333,7 +333,7 @@ export class ActivationCodesService {
           if (full) {
             codeError('forbidden', 'ALREADY_HAVE_ACCESS', 'You already have the whole course, including its files. Keep this code safe!', {
               what: 'COURSE',
-              title: eligibleCourses.find((c) => c.id === targetCourseId)?.title,
+              title: courseTitle,
             });
           }
         }
@@ -348,7 +348,7 @@ export class ActivationCodesService {
         if (existingAccess) {
           codeError('forbidden', 'ALREADY_HAVE_ACCESS', `You already have access to ${dto.targetType === 'FILE' ? 'this file' : 'these course files'}. Keep this code safe!`, {
             what: dto.targetType,
-            title: dto.targetType === 'FILE' ? attachment!.title : eligibleCourses.find((c) => c.id === targetCourseId)?.title,
+            title: dto.targetType === 'FILE' ? attachment!.title : courseTitle,
           });
         }
 
@@ -360,7 +360,7 @@ export class ActivationCodesService {
           }
         });
 
-        responseTitle = dto.targetType === 'FILE' ? attachment!.title : eligibleCourses.find(c => c.id === targetCourseId)!.title;
+        responseTitle = dto.targetType === 'FILE' ? attachment!.title : (courseTitle ?? '');
 
         await tx.activationCode.update({
           where: { id: activationCode.id },
@@ -434,8 +434,8 @@ export class ActivationCodesService {
 
     const course = await this.prisma.course.findFirst({ where: { id: courseId }, select: { id: true, title: true, type: true } });
     if (!course) codeError('notFound', 'TARGET_NOT_FOUND', 'Course not found.');
-    const eligible = await this.coursesService.getCoursesForStudent(studentId, true);
-    if (!eligible.some((c) => c.id === course.id)) {
+    const eligible = await this.coursesService.getFileCourseIdsForStudent(studentId);
+    if (!eligible.includes(course.id)) {
       codeError('forbidden', 'NOT_ELIGIBLE', 'This course is not part of your study plan.', { courseTitle: course.title });
     }
 
