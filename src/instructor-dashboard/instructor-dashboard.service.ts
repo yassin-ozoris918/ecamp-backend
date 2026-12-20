@@ -1,5 +1,14 @@
-import { Injectable, ForbiddenException } from '@nestjs/common';
+import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { accessActive, lectureAccessActive } from '../common/access-active';
+
+/** Lectures students can see: not deleted, and not inside a deleted chapter. */
+const visibleLecture = (courseId: string) => ({
+  courseId,
+  deletedAt: null,
+  OR: [{ chapterId: null }, { chapter: { deletedAt: null } }],
+});
+const FILE_SELECT = { id: true, title: true, type: true, createdAt: true } as const;
 
 @Injectable()
 export class InstructorDashboardService {
@@ -79,17 +88,42 @@ export class InstructorDashboardService {
     };
   }
 
+  /**
+   * The course header plus every file group the instructor can open: files added to the whole
+   * course, and the chapters (in the order students see them) with the files added to each chapter.
+   * Lecture files come with the lecture list.
+   */
   async getCourseOverview(instructorId: string, courseId: string) {
     await this.checkCourseAssignment(instructorId, courseId);
-    return this.prisma.course.findUnique({
+    const course = await this.prisma.course.findUnique({
       where: { id: courseId },
-      include: {
-        attachments: { select: { id: true, title: true, fileUrl: true, type: true } },
-        _count: {
-          select: { lectures: true, chapters: true, studentAccess: true },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        thumbnailUrl: true,
+        status: true,
+        type: true,
+        isFree: true,
+        validityDays: true,
+        allowFileDownload: true,
+        updatedAt: true,
+        attachments: { select: FILE_SELECT, orderBy: { createdAt: 'asc' } },
+        chapters: {
+          where: { deletedAt: null },
+          orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }],
+          select: {
+            id: true,
+            title: true,
+            isPublished: true,
+            attachments: { select: FILE_SELECT, orderBy: { createdAt: 'asc' } },
+          },
         },
       },
     });
+    if (!course) return null;
+    const lectures = await this.prisma.lecture.count({ where: visibleLecture(courseId) });
+    return { ...course, counts: { chapters: course.chapters.length, lectures } };
   }
 
   async getCourseAnalytics(instructorId: string, courseId: string) {
@@ -232,67 +266,115 @@ export class InstructorDashboardService {
     };
   }
 
-  async getCourseStudents(instructorId: string, courseId: string, page: number, limit: number) {
+  /**
+   * Everyone with access to this course (whole course or single lectures), newest first.
+   * accessType: FULL = whole-course access, LECTURES = single lectures only.
+   * active: whether that access still opens anything today (removed or ended access is not active).
+   */
+  async getCourseStudents(instructorId: string, courseId: string, page: number, limit: number, search?: string) {
     await this.checkCourseAssignment(instructorId, courseId);
+    page = Math.max(1, page || 1);
+    limit = Math.min(100, Math.max(1, limit || 20));
     const skip = (page - 1) * limit;
+    const now = new Date();
 
-    const courseAccess = await this.prisma.studentCourseAccess.findMany({
-      where: { courseId },
-      select: { studentId: true, createdAt: true }
-    });
-    
-    const lectureAccess = await this.prisma.studentLectureAccess.findMany({
-      where: { lecture: { courseId } },
-      select: { studentId: true, createdAt: true },
-      orderBy: { createdAt: 'asc' }
-    });
+    const [courseAccess, lectureAccess] = await Promise.all([
+      this.prisma.studentCourseAccess.findMany({
+        where: { courseId },
+        select: { studentId: true, createdAt: true, expiresAt: true },
+      }),
+      this.prisma.studentLectureAccess.findMany({
+        where: { lecture: { courseId } },
+        select: { studentId: true, createdAt: true, expiresAt: true, timerPausedAt: true, source: true, isStarted: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
 
-    const studentMap = new Map<string, Date>();
-    courseAccess.forEach(a => studentMap.set(a.studentId, a.createdAt));
-    lectureAccess.forEach(a => {
-      if (!studentMap.has(a.studentId) || a.createdAt < studentMap.get(a.studentId)!) {
-        studentMap.set(a.studentId, a.createdAt);
-      }
-    });
-
-    const uniqueStudentIds = Array.from(studentMap.keys());
-    const total = uniqueStudentIds.length;
-    
-    const sortedIds = uniqueStudentIds.sort((a, b) => studentMap.get(b)!.getTime() - studentMap.get(a)!.getTime());
-    
-    const paginatedIds = sortedIds.slice(skip, skip + limit);
-    
-    const studentsData = await this.prisma.user.findMany({
-      where: { id: { in: paginatedIds } },
-      select: { id: true, fullName: true, email: true, profilePictureUrl: true, createdAt: true }
+    type Row = { since: Date; full: boolean; active: boolean; lectures: number; started: number };
+    const rows = new Map<string, Row>();
+    const courseByStudent = new Map(courseAccess.map((a) => [a.studentId, a]));
+    courseAccess.forEach((a) =>
+      rows.set(a.studentId, { since: a.createdAt, full: true, active: accessActive(a, now), lectures: 0, started: 0 }),
+    );
+    lectureAccess.forEach((a) => {
+      const row = rows.get(a.studentId) ?? { since: a.createdAt, full: false, active: false, lectures: 0, started: 0 };
+      if (a.createdAt < row.since) row.since = a.createdAt;
+      row.lectures++;
+      if (a.isStarted) row.started++;
+      if (!row.active && lectureAccessActive(a, courseByStudent.get(a.studentId) ?? null, now)) row.active = true;
+      rows.set(a.studentId, row);
     });
 
-    const data = paginatedIds.map(id => {
-      const s = studentsData.find(u => u.id === id);
-      if (!s) return null;
-      return {
-        ...s,
-        enrollmentDate: studentMap.get(id)
-      };
-    }).filter(Boolean);
+    let ids = Array.from(rows.keys());
+    const q = search?.trim();
+    if (q && ids.length) {
+      const found = await this.prisma.user.findMany({
+        where: {
+          id: { in: ids },
+          OR: [{ fullName: { contains: q, mode: 'insensitive' } }, { email: { contains: q, mode: 'insensitive' } }],
+        },
+        select: { id: true },
+      });
+      const keep = new Set(found.map((u) => u.id));
+      ids = ids.filter((id) => keep.has(id));
+    }
+
+    ids.sort((a, b) => rows.get(b)!.since.getTime() - rows.get(a)!.since.getTime());
+    const total = ids.length;
+    const pageIds = ids.slice(skip, skip + limit);
+
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: pageIds } },
+      select: { id: true, fullName: true, email: true, profilePictureUrl: true, createdAt: true },
+    });
+    const byId = new Map(users.map((u) => [u.id, u]));
+    const data = pageIds
+      .map((id) => {
+        const s = byId.get(id);
+        if (!s) return null;
+        const r = rows.get(id)!;
+        return {
+          ...s,
+          enrollmentDate: r.since,
+          accessType: r.full ? 'FULL' : 'LECTURES',
+          active: r.active,
+          lecturesOpened: r.lectures,
+          lecturesStarted: r.started,
+        };
+      })
+      .filter(Boolean);
 
     return { data, total, page, limit };
   }
 
+  /** Lectures in the order students see them, each with its files, video count and how many students started it. */
   async getCourseLectures(instructorId: string, courseId: string) {
     await this.checkCourseAssignment(instructorId, courseId);
-    return this.prisma.lecture.findMany({
-      where: { courseId },
-      include: {
-        chapter: { select: { title: true } },
-        attachments: { select: { id: true, title: true, fileUrl: true, type: true, createdAt: true } },
-        _count: { select: { studentAccess: true, sessions: true } }
+    const lectures = await this.prisma.lecture.findMany({
+      where: visibleLecture(courseId),
+      select: {
+        id: true,
+        title: true,
+        chapterId: true,
+        isPublished: true,
+        requiresOwnCode: true,
+        durationDays: true,
+        durationHours: true,
+        durationMinutes: true,
+        createdAt: true,
+        chapter: { select: { id: true, title: true } },
+        attachments: { where: { deletedAt: null }, select: FILE_SELECT, orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }] },
+        _count: { select: { studentAccess: { where: { deletedAt: null } }, sessions: { where: { deletedAt: null } } } },
       },
-      orderBy: [
-        { chapter: { sortOrder: 'asc' } },
-        { sortOrder: 'asc' }
-      ]
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
     });
+    const started = await this.prisma.studentLectureAccess.groupBy({
+      by: ['lectureId'],
+      where: { lecture: { courseId }, isStarted: true },
+      _count: { _all: true },
+    });
+    const startedBy = new Map(started.map((g) => [g.lectureId, g._count._all]));
+    return lectures.map((l) => ({ ...l, startedCount: startedBy.get(l.id) ?? 0 }));
   }
 
   async getLectureAnalytics(instructorId: string, courseId: string, lectureId: string) {
@@ -315,7 +397,32 @@ export class InstructorDashboardService {
 
     const watchedStudents = thisLectureAccessStudents.filter(s => s.isStarted).length;
 
+    const lecture = await this.prisma.lecture.findFirst({
+      where: { id: lectureId, courseId },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        isPublished: true,
+        requiresOwnCode: true,
+        durationDays: true,
+        durationHours: true,
+        durationMinutes: true,
+        maxViews: true,
+        chapter: { select: { id: true, title: true } },
+        course: { select: { id: true, title: true } },
+        sessions: {
+          where: { deletedAt: null },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+          select: { id: true, title: true, duration: true, isPublished: true },
+        },
+        attachments: { where: { deletedAt: null }, select: FILE_SELECT, orderBy: [{ orderIndex: 'asc' }, { createdAt: 'asc' }] },
+      },
+    });
+    if (!lecture) throw new NotFoundException('Lecture not found in this course.');
+
     return {
+      lecture,
       enrolledStudents,
       watchedStudents,
       unwatchedStudents: enrolledStudents - watchedStudents,

@@ -349,6 +349,22 @@ export class AttachmentsService {
     return attachment;
   }
 
+  /**
+   * Admins open any file. An instructor opens a lecture, chapter or course file only in a course
+   * they are assigned to.
+   */
+  async assertStaffCanOpen(userId: string, role: Role, id: string) {
+    if (role === Role.ADMIN) return;
+    const lectureFile = await this.prisma.attachment.findUnique({
+      where: { id, deletedAt: null },
+      select: { lecture: { select: { courseId: true } } },
+    });
+    const courseId = lectureFile?.lecture?.courseId ?? (await findGroupFile(this.prisma, id))?.courseId;
+    if (!courseId) throw new NotFoundException('Attachment not found.');
+    const assigned = await this.prisma.courseInstructor.findFirst({ where: { courseId, instructorId: userId } });
+    if (!assigned) throw new ForbiddenException('You are not assigned to this course.');
+  }
+
   async getInstructorAttachmentViewUrl(id: string, forceDownload = false) {
     const file = await this.fileForViewing(id);
     return this.storage.generatePresignedGetUrl(file.fileUrl, 300, forceDownload);

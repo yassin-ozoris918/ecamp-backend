@@ -68,6 +68,7 @@ export class AttachmentsController {
       // url === null => view-only file: the client must use GET :id/stream (no direct URL is ever issued)
       return { url, viewOnly: url === null };
     } else {
+      await this.attachmentsService.assertStaffCanOpen(req.user.sub, req.user.role, id);
       const url = await this.attachmentsService.getInstructorAttachmentViewUrl(id, isDownload);
       return { url, viewOnly: false };
     }
@@ -81,6 +82,7 @@ export class AttachmentsController {
     @Res() res: Response,
   ) {
     try {
+      if (req.user.role !== Role.STUDENT) await this.attachmentsService.assertStaffCanOpen(req.user.sub, req.user.role, id);
       const file = req.user.role === Role.STUDENT
         ? await this.attachmentsService.getStudentAttachmentStream(req.user.sub, id)
         : await this.attachmentsService.getInstructorAttachmentStream(id);

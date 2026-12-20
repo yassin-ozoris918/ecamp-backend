@@ -32,9 +32,10 @@ export class InstructorDashboardController {
     @Req() req: RequestWithUser, 
     @Param('courseId') courseId: string,
     @Query('page') page: string = '1',
-    @Query('limit') limit: string = '20'
+    @Query('limit') limit: string = '20',
+    @Query('search') search?: string,
   ) {
-    return this.dashboardService.getCourseStudents(req.user.sub, courseId, parseInt(page, 10), parseInt(limit, 10));
+    return this.dashboardService.getCourseStudents(req.user.sub, courseId, parseInt(page, 10), parseInt(limit, 10), search);
   }
 
   @Get(':courseId/lectures')
