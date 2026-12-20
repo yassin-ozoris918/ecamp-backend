@@ -21,6 +21,9 @@ describe('Instructor course page (e2e)', () => {
   let mine: string;
   let other: string;
   let otherToken: string;
+  let admin: string;
+  let adminToken: string;
+  let videoId: string;
   let token: string;
   let courseId: string;
   let chapterA: string;
@@ -57,6 +60,9 @@ describe('Instructor course page (e2e)', () => {
     token = sign(i1, Role.INSTRUCTOR);
     otherToken = sign(i2, Role.INSTRUCTOR);
     get = as(token, 'icp-teacher');
+    const a = await mk('admin', Role.ADMIN);
+    admin = a.id;
+    adminToken = sign(a, Role.ADMIN);
 
     courseId = (await prisma.course.create({ data: { title: `Dynamics ${suffix}`, status: 'PUBLISHED', allowFileDownload: false } })).id;
     await prisma.courseInstructor.create({ data: { courseId, instructorId: mine } });
@@ -65,7 +71,7 @@ describe('Instructor course page (e2e)', () => {
     lectureA = (await prisma.lecture.create({ data: { courseId, chapterId: chapterA, title: 'Velocity', isPublished: true } })).id;
     deletedLecture = (await prisma.lecture.create({ data: { courseId, chapterId: chapterA, title: 'Deleted one', deletedAt: new Date() } })).id;
     await prisma.lecture.create({ data: { courseId, chapterId: goneChapter, title: 'In deleted chapter' } });
-    await prisma.session.create({ data: { lectureId: lectureA, title: 'Part 1', duration: 600 } });
+    videoId = (await prisma.session.create({ data: { lectureId: lectureA, title: 'Part 1', duration: 600, videoUrl: 'https://video.test/part1.mp4' } })).id;
     await prisma.session.create({ data: { lectureId: lectureA, title: 'Removed part', deletedAt: new Date() } });
     chapterFile = (await prisma.chapterAttachment.create({ data: { chapterId: chapterA, title: 'Kinematics summary', fileUrl: 'attachments/a.pdf', type: 'PDF' } })).id;
     courseFile = (await prisma.courseAttachment.create({ data: { courseId, title: 'Formula sheet', fileUrl: 'attachments/c.pdf', type: 'SHEET' } })).id;
@@ -86,7 +92,7 @@ describe('Instructor course page (e2e)', () => {
     await prisma.studentCourseAccess.deleteMany({ where: { courseId } });
     await prisma.studentLectureAccess.deleteMany({ where: { studentId: { in: students } } });
     await prisma.course.delete({ where: { id: courseId } }).catch(() => undefined);
-    await prisma.user.deleteMany({ where: { id: { in: [mine, other, ...students] } } });
+    await prisma.user.deleteMany({ where: { id: { in: [mine, other, admin, ...students] } } });
     await app.close();
   });
 
@@ -146,5 +152,31 @@ describe('Instructor course page (e2e)', () => {
       expect(res.status).not.toBe(404);
     }
     await get(`/attachments/${deletedFile}/view`).expect(404);
+  });
+
+  it('an admin who is not assigned can open the course, its lectures, files and videos', async () => {
+    const adm = as(adminToken, 'icp-admin');
+    const course = await adm(`/instructor/courses/${courseId}`).expect(200);
+    expect(course.body.chapters[0].attachments.map((f: any) => f.id)).toEqual([chapterFile]);
+    await adm(`/instructor/courses/${courseId}/lectures`).expect(200);
+    await adm(`/instructor/courses/${courseId}/students`).expect(200);
+    await adm(`/instructor/courses/${courseId}/lectures/${lectureA}/analytics`).expect(200);
+    const list = await adm('/instructor/courses').expect(200);
+    expect(list.body.map((c: any) => c.id)).toContain(courseId);
+    for (const id of [chapterFile, courseFile, lectureFile]) {
+      const res = await adm(`/attachments/${id}/view`);
+      expect([403, 404]).not.toContain(res.status);
+    }
+
+    await request(app.getHttpServer()).post(`/lectures/${lectureA}/start-access`)
+      .set('Authorization', `Bearer ${adminToken}`).expect(201);
+    const token = await adm(`/lectures/sessions/${videoId}/stream-token`).expect(200);
+    expect(token.body.playbackUrl).toBe('https://video.test/part1.mp4');
+    // Watching as staff leaves no student access row behind.
+    expect(await prisma.studentLectureAccess.count({ where: { studentId: admin } })).toBe(0);
+  });
+
+  it('an instructor still cannot watch a video in a course they are not assigned to', async () => {
+    await as(otherToken, 'icp-stranger')(`/lectures/sessions/${videoId}/stream-token`).expect(403);
   });
 });

@@ -14,7 +14,7 @@ export class InstructorDashboardController {
 
   @Get()
   async getCourses(@Req() req: RequestWithUser) {
-    return this.dashboardService.getInstructorCourses(req.user.sub);
+    return this.dashboardService.getInstructorCourses(req.user.sub, req.user.role);
   }
 
   @Get(':courseId')

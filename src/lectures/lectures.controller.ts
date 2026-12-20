@@ -50,7 +50,7 @@ export class LecturesController {
   }
 
   // Get secure playback token for Cloudflare + view-limit check + playback session token
-  @Roles(Role.STUDENT, Role.INSTRUCTOR)
+  @Roles(Role.STUDENT, Role.INSTRUCTOR, Role.ADMIN)
   @UseGuards(DeviceRestrictionGuard)
   @Get('sessions/:id/stream-token')
   @Header('Cache-Control', 'no-store') // one-time playback codes must never be cached
@@ -135,11 +135,12 @@ export class LecturesController {
     return this.lecturesService.setPublished(id, dto.published, dto.notify ?? true, req.user.sub, req.user.role);
   }
 
-  @Roles(Role.STUDENT, Role.INSTRUCTOR)
+  @Roles(Role.STUDENT, Role.INSTRUCTOR, Role.ADMIN)
   @Post(':id/start-access')
   startAccess(@Param('id') id: string, @Req() req: RequestWithUser) {
     const user = req.user;
-    if (user.role === Role.INSTRUCTOR) {
+    // Staff watch without a timer and without creating a student access row.
+    if (user.role === Role.INSTRUCTOR || user.role === Role.ADMIN) {
       return { success: true, isStarted: true, activatedAt: new Date(), expiresAt: null };
     }
     return this.lecturesService.startAccess(id, user.sub);

@@ -441,9 +441,10 @@ export class LecturesService {
 
     if (!session) throw new NotFoundException('Session not found');
 
-    if (role === Role.INSTRUCTOR) {
+    if (role === Role.INSTRUCTOR || role === Role.ADMIN) {
+      // Admins watch any lecture; instructors only in their own courses.
       await this.verifyCourseOwnership(session.lecture.courseId, studentId, role);
-      // Instructor bypasses all time limits and view limits
+      // Staff bypass all time limits and view limits
       let videoId = session.videoUrl;
       if (!videoId) throw new NotFoundException('Video not found');
       if (isAmaanRef(videoId)) return this.amaanPlayback(videoId, studentId, 'instructor-bypass');

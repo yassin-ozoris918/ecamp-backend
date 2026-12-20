@@ -14,6 +14,7 @@ const FILE_SELECT = { id: true, title: true, type: true, createdAt: true } as co
 export class InstructorDashboardService {
   constructor(private prisma: PrismaService) {}
 
+  /** Instructors see only courses they are assigned to; admins see every course. */
   private async checkCourseAssignment(instructorId: string, courseId: string) {
     const isAssigned = await this.prisma.courseInstructor.findFirst({
       where: {
@@ -22,11 +23,22 @@ export class InstructorDashboardService {
       },
     });
     if (!isAssigned) {
+      const user = await this.prisma.user.findUnique({ where: { id: instructorId }, select: { role: true } });
+      if (user?.role === 'ADMIN') return;
       throw new ForbiddenException('You are not assigned to this course.');
     }
   }
 
-  async getInstructorCourses(instructorId: string) {
+  async getInstructorCourses(instructorId: string, role?: string) {
+    if (role === 'ADMIN') {
+      return this.prisma.course.findMany({
+        orderBy: { updatedAt: 'desc' },
+        select: {
+          id: true, title: true, thumbnailUrl: true, description: true, status: true, type: true, isFree: true, updatedAt: true,
+          _count: { select: { lectures: true, chapters: true, studentAccess: true } },
+        },
+      });
+    }
     const assignments = await this.prisma.courseInstructor.findMany({
       where: { instructorId },
       include: {
